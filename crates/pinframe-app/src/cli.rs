@@ -114,20 +114,24 @@ fn init_logging() -> Result<crate::logging::LogGuard> {
     crate::logging::init(&dir)
 }
 
-/// 按配置装配后端（`[capture] backend` / `include_cursor` / 降级阈值）。
-fn backend_from_config() -> Result<WinBackend> {
+fn load_config() -> Result<crate::config::Config> {
     let path = crate::paths::config_path()?;
-    let config = crate::config::Config::load_or_create(&path)?;
-    Ok(WinBackend::with_options(WinOptions {
+    crate::config::Config::load_or_create(&path)
+}
+
+/// 按配置装配后端（`[capture] backend` / `include_cursor` / 降级阈值）。
+fn backend_from_config(config: &crate::config::Config) -> WinBackend {
+    WinBackend::with_options(WinOptions {
         preference: config.capture.preference(),
         include_cursor: config.capture.include_cursor,
         wgc_slow_threshold: Duration::from_millis(config.capture.wgc_slow_threshold_ms.max(1)),
-    }))
+    })
 }
 
 fn probe() -> Result<i32> {
     let _guard = init_logging()?;
-    let backend = backend_from_config()?;
+    let config = load_config()?;
+    let backend = backend_from_config(&config);
 
     let monitors = backend.monitors().context("枚举显示器失败")?;
     println!("平台后端：{}", backend.name());
@@ -247,20 +251,28 @@ fn probe() -> Result<i32> {
 /// 只是触发方式暂时是命令行（全局热键在 M5）。
 fn capture_overlay() -> Result<i32> {
     let _guard = init_logging()?;
-    let backend = backend_from_config()?;
+    // 与抓屏并行预热 GPU：适配器枚举 ~270 ms，放在抓屏前启动能把这段遮掉大半。
+    pinframe_ui::overlay::prewarm_gpu();
+    let config = load_config()?;
+    let backend = backend_from_config(&config);
 
     let frame = capture_once(&backend)?;
     // 带上显示器矩形：覆盖层里 `Ctrl+Shift+A` 要按光标所在屏全选（CAP-06）。
     let frozen = pinframe_ui::overlay::FrozenFrame::from(frame.clone());
 
     let started = std::time::Instant::now();
-    let outcome = pinframe_ui::overlay::run(frozen).context("覆盖层运行失败")?;
-    let rect = match outcome {
+    let options = pinframe_ui::overlay::OverlayOptions {
+        // egui 自带字体没有 CJK，中文按钮靠系统字体；拿不到就自动切成英文。
+        font: pinframe_win::system_cjk_font(),
+    };
+    let outcome = pinframe_ui::overlay::run(frozen, options).context("覆盖层运行失败")?;
+    let (rect, save) = match outcome {
         pinframe_ui::overlay::Outcome::Cancelled => {
             println!("已取消（未写入剪贴板）");
             return Ok(0);
         }
-        pinframe_ui::overlay::Outcome::Selected(rect) => rect,
+        pinframe_ui::overlay::Outcome::Selected(rect) => (rect, false),
+        pinframe_ui::overlay::Outcome::Save(rect) => (rect, true),
     };
 
     let (width, height, rgba) = crop_rgba(
@@ -273,24 +285,37 @@ fn capture_overlay() -> Result<i32> {
     )
     .with_context(|| format!("选区 {rect} 不在冻结帧 {} 内", frame.bounds()))?;
     let image = RawImage::from_rgba(width, height, rgba).context("裁剪结果长度不一致")?;
-    backend.write_image(&image).context("写入剪贴板失败")?;
-    // 进程即将退出，必须等 PNG 补写落袋，否则线程被直接杀掉（§9.5 双格式）。
-    backend.flush_async();
 
-    println!(
-        "已复制选区：{}x{} @({}, {})，覆盖层用时 {} ms",
-        width,
-        height,
-        rect.x,
-        rect.y,
-        started.elapsed().as_millis()
-    );
+    if save {
+        // OUT-02：只落盘，不动剪贴板（「另存为」的语义）。
+        let path = crate::save::save_image(&image, &config).context("另存为失败")?;
+        println!(
+            "已保存：{}（{}x{}，覆盖层用时 {} ms）",
+            path.display(),
+            width,
+            height,
+            started.elapsed().as_millis()
+        );
+    } else {
+        backend.write_image(&image).context("写入剪贴板失败")?;
+        // 进程即将退出，必须等 PNG 补写落袋，否则线程被直接杀掉（§9.5 双格式）。
+        backend.flush_async();
+        println!(
+            "已复制选区：{}x{} @({}, {})，覆盖层用时 {} ms",
+            width,
+            height,
+            rect.x,
+            rect.y,
+            started.elapsed().as_millis()
+        );
+    }
     Ok(0)
 }
 
 fn capture_full() -> Result<i32> {
     let _guard = init_logging()?;
-    let backend = backend_from_config()?;
+    let config = load_config()?;
+    let backend = backend_from_config(&config);
 
     let frame = capture_once(&backend)?;
     let cursor = backend.cursor_position()?;

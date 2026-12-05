@@ -8,3 +8,6 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+# 编码器是纯 Rust、无平台依赖，放 core 便于单测与复用（README 的「导出」职责）。
+png.workspace = true
+jpeg-encoder.workspace = true

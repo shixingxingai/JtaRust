@@ -56,6 +56,29 @@ const CLIPBOARD_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 static DPI_AWARE: Once = Once::new();
 
+/// 覆盖层要用的中文字体。egui 自带字体没有 CJK，缺了它「复制/保存」会变豆腐块。
+///
+/// 规格 §10.1 计划内嵌 Noto Sans SC，但 `assets/` 目前是空的；先用系统 SimHei
+/// （Windows 10 起自带），M3 换内嵌字体时只动这一个函数与 `assets/`。
+pub fn system_cjk_font() -> Option<Arc<[u8]>> {
+    static FONT: OnceLock<Option<Arc<[u8]>>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        let windir = std::env::var_os("WINDIR")?;
+        let fonts = std::path::Path::new(&windir).join("Fonts");
+        // `.ttc` 是字体集合，ab_glyph 解析不了，只选单字体文件。
+        ["simhei.ttf", "Deng.ttf", "simsun.ttf"]
+            .iter()
+            .find_map(|name| {
+                let path = fonts.join(name);
+                std::fs::read(&path)
+                    .ok()
+                    .filter(|bytes| !bytes.is_empty())
+                    .map(Arc::from)
+            })
+    })
+    .clone()
+}
+
 /// 抓取行为。`backend = "auto"` 的强制项与阈值都在这里（§9.6 `[capture]`）。
 #[derive(Debug, Clone, Copy)]
 pub struct WinOptions {

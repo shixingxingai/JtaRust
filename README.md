@@ -2,8 +2,9 @@
 
 以 Rust 为基础的截图 + 贴图工具。按 F1 框选、标注、复制；按 F3 把图片钉在屏幕上，可拖动、缩放、调透明度、鼠标穿透。
 
-> 当前处于 **M1（捕获）收尾**：WGC 主路径（逐屏抓取 + 拼接）与 GDI 降级、剪贴板 DIB+PNG 双格式、
-> 覆盖层选区/放大镜/键盘微调都已跑通，命令行可直接截屏；标注（M3）、贴图（M4）尚未实现。
+> 当前处于 **M2（覆盖层与输出）**：WGC/GDI 捕获、剪贴板双格式、wgpu+egui 覆盖层
+> （压暗/选区/放大镜/尺寸标签/色值/工具栏）、另存 PNG/JPG 都已跑通；
+> 标注（M3）、贴图（M4）尚未实现。
 > 规格书见 [`docs/spec.md`](docs/spec.md)。
 
 ## 状态
@@ -23,11 +24,11 @@
 | 命令行 `--capture` / `--capture-full` / `--probe` | ✅ M1（部分） |
 | S0 spike：WGC 实测 | ✅ 热路径 9.5 ms（1440p） |
 | S0 spike：Intel 核显透明窗 / 中文 IME | ⬜ 本机无法验证（见 `docs/s0-spike.md`） |
-| 覆盖层：压暗 + 选区 + 放大镜 + 键盘微调 + 复制（softbuffer 临时后端） | ✅ M1（部分） |
+| 覆盖层：wgpu + egui（压暗/选区/准星/放大镜/尺寸标签/色值/工具栏） | ✅ M2 |
+| 另存 PNG / JPG（目录 / 模板 / 质量） | ✅ M2 |
 | 工具链固定（`rust-toolchain.toml`） | ✅ M0 |
 | CI 门禁（fmt / clippy / test / arch / privacy / 覆盖率 / deny） | ✅ M0 |
 | 覆盖层预创建（§9.1） | ⬜ M1（实测窗口+surface 首帧 40 ms，暂不需要） |
-| 尺寸标签、像素色值文字、工具栏 | ⬜ M2（要文字排版，随 egui） |
 | 标注引擎 | ⬜ M3 |
 | 贴图窗口 | ⬜ M4 |
 | 热键、托盘、设置 | ⬜ M5 |
@@ -46,7 +47,7 @@ cargo run -p pinframe-app
 命令行模式（不建窗口，跑完即退）：
 
 ```bash
-cargo run -p pinframe-app -- --capture        # 冻结屏幕 + 选区覆盖层（拖拽选区，Enter/双击复制，Esc/右键取消）
+cargo run -p pinframe-app -- --capture        # 冻结屏幕 + 选区覆盖层（Enter/双击复制，Ctrl+S 另存，Esc/右键取消）
 cargo run -p pinframe-app -- --probe          # 显示器/抓取偏好 + 冷/热两次抓屏耗时 + 剪贴板自检
 cargo run -p pinframe-win --example wgc_spike # S0：WGC 首帧/读回耗时实测
 cargo run -p pinframe-app -- --capture-full   # 截当前显示器并复制到剪贴板
@@ -68,6 +69,9 @@ cargo run -p pinframe-app -- --help
 >
 > 依赖两套 Windows 绑定：Win32 用 `windows-sys` 0.52，WGC（WinRT）用 `windows` 0.61。
 > 两者都只在 `pinframe-win` 内部，`pinframe-platform` 的 trait 边界不变。
+>
+> 覆盖层渲染用 `wgpu 24` + `egui 0.31`（`egui-winit` / `egui-wgpu`）。egui 自带字体不含中文，
+> 目前读系统 `SimHei`（`pinframe-win::system_cjk_font`）；`assets/` 内嵌 Noto Sans SC 仍待 M3。
 
 ## 检查
 
@@ -101,7 +105,7 @@ crates/
   pinframe-core/       几何、图元、撤销、导出（纯逻辑，可单测）
   pinframe-platform/   平台 trait：捕获、剪贴板、热键、自启、窗口扩展
   pinframe-win/        Windows 实现（WGC/GDI 捕获、剪贴板、显示器）
-  pinframe-ui/         窗口与渲染
+  pinframe-ui/         窗口与渲染（wgpu + egui 覆盖层）
   pinframe-app/        配置、日志、装配
   pinframe-xtask/      check-arch / check-privacy 等仓库检查
 docs/

@@ -38,9 +38,18 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ] }
 tracing-appender = "0.2"
 winit = "0.30"
-# M1 覆盖层先用 CPU 提交（softbuffer），把交互跑通；M3 需要 shader（马赛克/模糊）时
-# 再换 wgpu，替换面只在 pinframe-ui::overlay。
-softbuffer = "0.4"
+
+# 覆盖层渲染：wgpu + egui（§8.5）。egui 负责文字/工具栏，冻结帧作为纹理铺满。
+# 版本必须配套：egui-wgpu 0.31 ↔ wgpu 24，egui-winit 0.31 ↔ winit 0.30。
+wgpu = "24"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = { version = "0.31", default-features = false }
+pollster = "0.4"
+
+# OUT-02：文件名模板要本地时间；JPG 用轻量编码器（不引 image 全家桶）。
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jpeg-encoder = "0.6"
 
 # Windows API。固定在 0.52（= winit 已使用的版本线）：0.59+ 改用 raw-dylib 链接，
 # 在本机的 GNU 工具链下会调 dlltool 失败（规格书 §7.1 / 风险 R16）。

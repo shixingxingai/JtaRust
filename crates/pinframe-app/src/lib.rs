@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod logging;
 pub mod paths;
+pub mod save;
 
 use anyhow::Result;
 use pinframe_platform::ScreenCapture;
@@ -37,8 +38,10 @@ pub fn run() -> Result<()> {
         preference = %backend.options().preference,
         "平台后端就绪"
     );
-    // 把 WGC 的 150 ms 冷启动挪到后台，别让它落在第一次热键上（§9.1）。
+    // 把 WGC 的 150 ms 与 GPU 适配器的 270 ms 冷启动挪到后台，
+    // 别让它们落在第一次热键上（§9.1 的预创建要求）。
     backend.prewarm_async();
+    pinframe_ui::overlay::prewarm_gpu();
 
     match backend.monitors() {
         Ok(monitors) => {
