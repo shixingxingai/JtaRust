@@ -2,9 +2,18 @@
 
 ## 开发环境
 
-- Rust 1.99.1（`rustup toolchain install 1.99.1`）
-- Windows 10 1809+，x64
-- 推荐 MSVC 工具链；本机若只有 GNU 工具链，M0 阶段同样可以构建
+- Rust **1.99.1**——版本由仓库根 [`rust-toolchain.toml`](rust-toolchain.toml) 固定，
+  `rustup` 进目录会自动装好（含 `rustfmt` / `clippy` / `llvm-tools-preview` 与 x64、arm64 两个 MSVC target）；
+- Windows 10 1809+，x64（本机没有 MSVC 链接器时，见下方「GNU 降级」）；
+- `Cargo.toml` 的 `rust-version` 与工具链同值，**不要**随手调低——没有 CI 覆盖过的版本不写进 MSRV。
+
+GNU 降级（仅本机，CI 与发版永远走 MSVC）：
+
+```bash
+rustup override set stable-x86_64-pc-windows-gnu   # override 优先于 rust-toolchain.toml
+```
+
+GNU 下部分 `windows-sys`（raw-dylib）版本编不过，依赖版本以 CI 的 MSVC 结果为准（规格书 §7.1）。
 
 ```bash
 cargo build
@@ -18,9 +27,11 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p pinframe-xtask -- check-arch
+cargo run -p pinframe-xtask -- check-privacy
 ```
 
-CI 会在 Windows 上跑同样的四步，外加 `cargo-deny` 许可证审计。
+CI 在 Windows 上跑上述全部，外加 `cargo build --profile ci`、`cargo-deny` 许可证审计，
+以及覆盖率门禁（`pinframe-core` + `pinframe-platform` ≥70% 行覆盖）。
 
 ## 架构边界（硬性）
 

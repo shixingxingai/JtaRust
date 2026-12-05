@@ -12,7 +12,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+# MSRV 只声明我们真正验证过的版本（= rust-toolchain.toml 的 channel）。
+# 没有 CI 覆盖的更低版本不写进这里，否则是虚假承诺。
+rust-version = "1.99.1"
 license = "MIT OR Apache-2.0"
 authors = ["Pinframe contributors"]
 
@@ -44,3 +46,13 @@ codegen-units = 1
 strip = true
 panic = "unwind"
 incremental = false
+
+# CI 的 PR 检查用这个：继承 release 但用瘦 LTO 提速（规格书 §6.5 / §10.2）。
+# 体积与启动指标只认 release，不要拿 ci 的产物做基准。
+[profile.ci]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 16
+strip = true
+debug = false

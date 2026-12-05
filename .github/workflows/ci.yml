@@ -7,13 +7,17 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
   check:
+    name: fmt / clippy / test / arch / privacy
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
+      # 工具链由 rust-toolchain.toml 固定（channel + rustfmt/clippy/llvm-tools + 两个 target）。
+      # 本机若 `rustup override` 到 GNU，override 优先；CI 永远走 MSVC。
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show
 
@@ -28,8 +32,47 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # 架构边界：core/ui 不得出现平台细节，cfg(target_os) 只允许在 win/app（规格书 §15）
       - name: Architecture boundaries
         run: cargo run -p pinframe-xtask -- check-arch
 
+      # 零网络承诺：依赖里出现 HTTP/更新/遥测，或 PRIVACY.md 丢了关键披露，直接红（§6.4 / §11.6）
+      - name: Privacy guard
+        run: cargo run -p pinframe-xtask -- check-privacy
+
+      # 用 CI 专用瘦 LTO profile 编一次，确保 release 路径（strip / panic=unwind）也能过（§6.5）
+      - name: Build (ci profile)
+        run: cargo build -p pinframe-app --profile ci
+
       - name: License audit
         uses: EmbarkStudios/cargo-deny-action@v2
+
+  coverage:
+    name: coverage gate (core + platform >= 70%)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      # 只统计 pinframe-core 与 pinframe-platform（win/ui 依赖真实窗口与显卡，不计入，§12.1）
+      - name: Coverage (lines >= 70%)
+        run: >
+          cargo llvm-cov
+          -p pinframe-core -p pinframe-platform
+          --lcov --output-path lcov.info
+          --fail-under-lines 70
+
+      - name: Upload lcov
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+          if-no-files-found: ignore

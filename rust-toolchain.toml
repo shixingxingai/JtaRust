@@ -1,0 +1,16 @@
+# 固定构建工具链：本仓库只用这一个版本验证过（见 README「工具链」与规格书 §10.2）。
+# 升级流程：改 channel → 本地跑 `cargo fmt --all --check && cargo clippy --workspace
+# --all-targets -- -D warnings && cargo test --workspace` → 同时改 Cargo.toml 的
+# `rust-version` 与 README/CONTRIBUTING 的数字 → 一次提交。
+#
+# 注意：本机若用 `rustup override set stable-x86_64-pc-windows-gnu` 降级到 GNU
+# （无 MSVC 链接器时，见规格书 §7.1），**override 优先于本文件**，CI 则按本文件
+# 安装 MSVC 工具链。两边差异是已知且故意的：依赖版本必须在 CI 上验证。
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["rustfmt", "clippy", "llvm-tools-preview"]
+targets = [
+    "x86_64-pc-windows-msvc",  # 主目标
+    "aarch64-pc-windows-msvc", # 次目标（M6 出 arm64 包）
+]

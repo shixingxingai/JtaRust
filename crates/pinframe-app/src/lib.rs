@@ -6,7 +6,7 @@ pub mod paths;
 
 use anyhow::Result;
 use pinframe_platform::ScreenCapture;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub fn run() -> Result<()> {
     let log_dir = paths::log_dir()?;
@@ -20,11 +20,9 @@ pub fn run() -> Result<()> {
 
     let config_path = paths::config_path()?;
     let config = config::Config::load_or_create(&config_path)?;
-    info!(
-        path = %config_path.display(),
-        config_version = config.config_version,
-        "配置已加载"
-    );
+    info!(config_version = config.config_version, "配置已加载");
+    // 路径含 Windows 用户名，只在 debug 级出现；默认 info 级不落盘（PRIVACY.md）。
+    debug!(path = %config_path.display(), "配置文件位置");
 
     let backend = pinframe_win::WinBackend::new();
     info!(backend = backend.name(), "平台后端就绪");

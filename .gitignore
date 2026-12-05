@@ -11,5 +11,9 @@
 
 .workbuddy/
 
+# 覆盖率产物（CI 的 lcov 与本地 llvm-cov 输出）
+lcov.info
+*.profraw
+
 # 本地安装器缓存（不入库）
 /tools/
