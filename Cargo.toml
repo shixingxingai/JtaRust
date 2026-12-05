@@ -39,6 +39,18 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 tracing-appender = "0.2"
 winit = "0.30"
 
+# Windows API。固定在 0.52（= winit 已使用的版本线）：0.59+ 改用 raw-dylib 链接，
+# 在本机的 GNU 工具链下会调 dlltool 失败（规格书 §7.1 / 风险 R16）。
+# 装好 MSVC Build Tools 后可评估升级，届时只需改这一处。
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

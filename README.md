@@ -2,7 +2,8 @@
 
 以 Rust 为基础的截图 + 贴图工具。按 F1 框选、标注、复制；按 F3 把图片钉在屏幕上，可拖动、缩放、调透明度、鼠标穿透。
 
-> 当前处于 **M0（骨架）**。窗口能起来，配置与日志能跑通，截图/贴图尚未实现。
+> 当前处于 **M1（捕获）进行中**：显示器枚举、GDI 截屏、剪贴板 DIB 写读已跑通，
+> 可以在命令行直接截屏；覆盖层/选区/标注/贴图尚未实现。
 > 规格书见 [`docs/spec.md`](docs/spec.md)。
 
 ## 状态
@@ -14,11 +15,16 @@
 | 几何类型（物理像素 Point/Size/Rect + 8 单测） | ✅ M0 |
 | 配置读写（含损坏备份与迁移钩子） | ✅ M0（字段未补齐，见规格书 §9.6） |
 | 日志（按天轮转 + 7 天清理） | ✅ M0 |
-| 平台 trait 骨架 | ⚠️ M0（M1 按规格书 §7.3 改造） |
+| 平台 trait 目标形态（`Arc<[u8]>` / 异步捕获 / `Pointer`） | ✅ M1（部分） |
+| 显示器枚举 + 虚拟桌面几何 | ✅ M1（部分） |
+| GDI 截屏（`BitBlt`） | ✅ M1（部分，WGC 未接入） |
+| 剪贴板 `CF_DIBV5` 写 / 读 | ✅ M1（部分，PNG 补写未做） |
+| 命令行 `--capture-full` / `--probe` | ✅ M1（部分） |
 | 工具链固定（`rust-toolchain.toml`） | ✅ M0 |
 | CI 门禁（fmt / clippy / test / arch / privacy / 覆盖率 / deny） | ✅ M0 |
-| 屏幕捕获（WGC / GDI） | ⬜ M1 |
-| 选区、放大镜、标注 | ⬜ M2–M3 |
+| 屏幕捕获：WGC 逐屏 + 拼接、自适应降级 | ⬜ M1（剩余） |
+| 覆盖层预创建、选区、放大镜 | ⬜ M1–M2 |
+| 标注引擎 | ⬜ M3 |
 | 贴图窗口 | ⬜ M4 |
 | 热键、托盘、设置 | ⬜ M5 |
 | 签名与安装包 | ⬜ M6 |
@@ -32,6 +38,18 @@ cargo run -p pinframe-app
 ```
 
 按 `Esc` 或关闭窗口退出。
+
+命令行模式（不建窗口，跑完即退）：
+
+```bash
+cargo run -p pinframe-app -- --probe          # 显示器/虚拟桌面信息 + 实测一次抓屏耗时
+cargo run -p pinframe-app -- --capture-full   # 截当前显示器并复制到剪贴板
+cargo run -p pinframe-app -- --version
+cargo run -p pinframe-app -- --help
+```
+
+> release 版是 windows 子系统，控制台输出要到 M5 用 `AttachConsole` 接管后才可见；
+> 功能本身照常执行，摘要也会写进日志。
 
 > **工具链**：由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定在 **1.99.1**
 > （含 `rustfmt` / `clippy` / `llvm-tools-preview` 与 x64、arm64 两个 MSVC target）。

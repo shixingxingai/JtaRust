@@ -1,0 +1,439 @@
+//! 命令行入口（规格书 §6.6）。
+//!
+//! 无参数 = GUI。带参数时**不建窗口**，在控制台里跑完就退出，
+//! 这样脚本、快捷方式、第三方工具可以直接调用，也不会因为起窗口抢焦点。
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use pinframe_core::geom::PhysicalRect;
+use pinframe_platform::{ClipboardImage, Pointer, RawImage, ScreenCapture};
+use pinframe_win::WinBackend;
+
+/// 等一次抓取的上限。4K 三屏在慢机上也要几秒余量，超过就是真的卡住了。
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Gui,
+    Probe,
+    CaptureFull,
+    Version,
+    Help,
+    ResetConfig,
+}
+
+/// 纯函数，方便单测：参数非法返回人话，不要 panic。
+pub fn parse(args: &[String]) -> std::result::Result<Command, String> {
+    let mut chosen: Option<Command> = None;
+    for arg in args {
+        let parsed = match arg.as_str() {
+            "--probe" => Command::Probe,
+            "--capture-full" => Command::CaptureFull,
+            "--version" | "-V" => Command::Version,
+            "--help" | "-h" => Command::Help,
+            "--reset-config" => Command::ResetConfig,
+            other => return Err(format!("未知参数：{other}")),
+        };
+        if let Some(previous) = chosen {
+            return Err(format!(
+                "一次只能指定一个模式（已有 {}，又给了 {arg}）",
+                match previous {
+                    Command::Probe => "--probe",
+                    Command::CaptureFull => "--capture-full",
+                    Command::Version => "--version",
+                    Command::Help => "--help",
+                    Command::ResetConfig => "--reset-config",
+                    Command::Gui => unreachable!(),
+                }
+            ));
+        }
+        chosen = Some(parsed);
+    }
+    Ok(chosen.unwrap_or(Command::Gui))
+}
+
+pub fn run() -> Result<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match parse(&args) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("{message}\n");
+            print_help();
+            return Ok(2);
+        }
+    };
+
+    match command {
+        Command::Help => {
+            print_help();
+            Ok(0)
+        }
+        Command::Version => {
+            println!(
+                "Pinframe {} ({} {})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            Ok(0)
+        }
+        Command::ResetConfig => reset_config(),
+        Command::Gui => {
+            crate::run()?;
+            Ok(0)
+        }
+        Command::Probe => probe(),
+        Command::CaptureFull => capture_full(),
+    }
+}
+
+fn print_help() {
+    println!(
+        "Pinframe {} — 截图 + 贴图\n\
+         \n\
+         用法：pinframe [选项]\n\
+         \n\
+         不带参数            启动界面（当前 M1：仅空窗口）\n\
+         --probe             打印显示器/虚拟桌面信息，实测一次抓屏耗时\n\
+         --capture-full      截取光标所在显示器并复制到剪贴板（不进覆盖层）\n\
+         --reset-config      删除配置文件后使用默认设置\n\
+         --version, -V       打印版本\n\
+         --help, -h          显示本帮助",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn init_logging() -> Result<crate::logging::LogGuard> {
+    let dir = crate::paths::log_dir()?;
+    crate::logging::init(&dir)
+}
+
+fn probe() -> Result<i32> {
+    let _guard = init_logging()?;
+    let backend = WinBackend::new();
+
+    let monitors = backend.monitors().context("枚举显示器失败")?;
+    println!("平台后端：{}", backend.name());
+    println!("显示器：{} 台", monitors.len());
+    for monitor in &monitors {
+        println!(
+            "  id=0x{:08x} {}x{} @({}, {}) 缩放 {:.0}%{}",
+            monitor.id,
+            monitor.width,
+            monitor.height,
+            monitor.x,
+            monitor.y,
+            monitor.scale * 100.0,
+            if monitor.primary { "（主屏）" } else { "" }
+        );
+    }
+
+    let bounds = backend.virtual_desktop_bounds()?;
+    println!("虚拟桌面：{bounds}");
+
+    let started = std::time::Instant::now();
+    let frame = capture_once(&backend)?;
+    let elapsed = started.elapsed();
+
+    println!(
+        "抓取：{}x{} origin=({}, {}) 后端={} 长度校验={}",
+        frame.width,
+        frame.height,
+        frame.origin_x,
+        frame.origin_y,
+        frame.backend,
+        if frame.is_len_consistent() {
+            "ok"
+        } else {
+            "不一致"
+        }
+    );
+    let checksum: u64 = frame
+        .rgba
+        .iter()
+        .step_by(4093)
+        .map(|byte| u64::from(*byte))
+        .sum();
+    println!(
+        "耗时：{} ms（含线程启动）；抽样校验和 {checksum}",
+        elapsed.as_millis()
+    );
+
+    let cursor = backend.cursor_position()?;
+    if let Some(monitor) = backend.monitor_at(cursor)? {
+        println!(
+            "光标：({}, {}) 在 {}x{} @({}, {}) 上",
+            cursor.x, cursor.y, monitor.width, monitor.height, monitor.x, monitor.y
+        );
+    }
+
+    // 排障用：设 PINFRAME_DUMP=<path.bmp> 把这次冻结帧落盘，人眼确认没抓错/没串色。
+    if let Some(path) = std::env::var_os("PINFRAME_DUMP") {
+        let (width, height, rgba) = match std::env::var("PINFRAME_DUMP_RECT")
+            .ok()
+            .and_then(|spec| parse_rect(&spec))
+        {
+            Some(rect) => crop_rgba(
+                frame.width,
+                frame.height,
+                frame.origin_x,
+                frame.origin_y,
+                &frame.rgba,
+                rect,
+            )
+            .unwrap_or_else(|| (frame.width, frame.height, frame.rgba.to_vec())),
+            None => (frame.width, frame.height, frame.rgba.to_vec()),
+        };
+        let image = RawImage::from_rgba(width, height, rgba).context("冻结帧长度不一致")?;
+        let path = std::path::PathBuf::from(path);
+        write_bmp(&path, &image)?;
+        println!("已写出 BMP：{}（{}x{}）", path.display(), width, height);
+    }
+
+    // 顺带自检剪贴板通道：`--capture-full` 之后跑一次 probe 就能确认 DIB 写进去又能读回来。
+    match backend.read_image() {
+        Ok(Some(image)) => println!("剪贴板：有图 {}x{}", image.width, image.height),
+        Ok(None) => println!("剪贴板：当前无 CF_DIBV5 图片"),
+        Err(err) => println!("剪贴板：读取失败（{err}）"),
+    }
+
+    Ok(0)
+}
+
+fn capture_full() -> Result<i32> {
+    let _guard = init_logging()?;
+    let backend = WinBackend::new();
+
+    let frame = capture_once(&backend)?;
+    let cursor = backend.cursor_position()?;
+    let target = backend
+        .monitor_at(cursor)?
+        .map_or_else(|| frame.bounds(), |monitor| monitor.bounds());
+
+    let started = std::time::Instant::now();
+    let (width, height, rgba) = crop_rgba(
+        frame.width,
+        frame.height,
+        frame.origin_x,
+        frame.origin_y,
+        &frame.rgba,
+        target,
+    )
+    .with_context(|| format!("目标区域 {target} 不在冻结帧 {} 内", frame.bounds()))?;
+    let image =
+        RawImage::from_rgba(width, height, rgba).context("裁剪结果长度不一致（内部错误）")?;
+    backend.write_image(&image).context("写入剪贴板失败")?;
+
+    println!(
+        "已复制到剪贴板：{}x{}（裁剪 + 写 DIB 用时 {} ms）",
+        width,
+        height,
+        started.elapsed().as_millis()
+    );
+    Ok(0)
+}
+
+fn capture_once(backend: &WinBackend) -> Result<pinframe_platform::CapturedFrame> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    backend.request_virtual_desktop(sender)?;
+    receiver
+        .recv_timeout(CAPTURE_TIMEOUT)
+        .context("等待捕获线程超时")?
+        .map_err(anyhow::Error::from)
+}
+
+/// 解析 `x,y,w,h` 形式的矩形（排障用，屏幕坐标）。
+fn parse_rect(spec: &str) -> Option<PhysicalRect> {
+    let parts: Vec<i64> = spec
+        .split(',')
+        .map(|part| part.trim().parse::<i64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match parts.as_slice() {
+        [x, y, w, h]
+            if *w > 0 && *h > 0 && *w <= i64::from(u32::MAX) && *h <= i64::from(u32::MAX) =>
+        {
+            Some(PhysicalRect::new(
+                *x as i32, *y as i32, *w as u32, *h as u32,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// 写 32 位 BMP（bottom-up BGRA）。只给排障用：`PINFRAME_DUMP` 指定路径即落盘，
+/// 不参与正常流程，也不进规格书的功能清单。
+pub fn write_bmp(path: &std::path::Path, image: &RawImage) -> Result<()> {
+    let pixel_len = image.rgba.len();
+    let file_len = 54 + pixel_len;
+    let mut out = Vec::with_capacity(file_len);
+
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_len as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(image.width as i32).to_le_bytes());
+    out.extend_from_slice(&(image.height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixel_len as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let stride = image.width as usize * 4;
+    for row in (0..image.height as usize).rev() {
+        let start = row * stride;
+        for pixel in image.rgba[start..start + stride].as_chunks::<4>().0 {
+            out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0xFF]);
+        }
+    }
+
+    std::fs::write(path, out).with_context(|| format!("写 BMP 失败：{}", path.display()))
+}
+
+/// 从整块冻结帧里裁出 `rect`（`ScreenSpace`），返回 `(width, height, RGBA)`。
+///
+/// 与 `PhysicalRect::intersection` 同语义：越界部分裁掉，完全不相交时返回 `None`。
+/// 单独抽成纯函数是为了能脱离桌面单测（M1 起就在这条路径上）。
+pub fn crop_rgba(
+    frame_width: u32,
+    frame_height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    rgba: &[u8],
+    rect: PhysicalRect,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if rgba.len() != frame_width as usize * frame_height as usize * 4 {
+        return None;
+    }
+    let frame = PhysicalRect::new(origin_x, origin_y, frame_width, frame_height);
+    let clipped = frame.intersection(rect)?;
+    let left = (clipped.x - origin_x) as usize;
+    let top = (clipped.y - origin_y) as usize;
+    let width = clipped.width as usize;
+    let height = clipped.height as usize;
+
+    let frame_stride = frame_width as usize * 4;
+    let mut out = Vec::with_capacity(width * height * 4);
+    for row in 0..height {
+        let start = (top + row) * frame_stride + left * 4;
+        out.extend_from_slice(&rgba[start..start + width * 4]);
+    }
+    Some((clipped.width, clipped.height, out))
+}
+
+fn reset_config() -> Result<i32> {
+    let path = crate::paths::config_path()?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => println!("已删除配置：{}", path.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            println!("配置不存在，无需重置：{}", path.display());
+        }
+        Err(err) => return Err(err).with_context(|| format!("删除配置失败：{}", path.display())),
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn empty_args_means_gui() {
+        assert_eq!(parse(&[]).unwrap(), Command::Gui);
+    }
+
+    #[test]
+    fn recognises_modes() {
+        assert_eq!(parse(&args(&["--probe"])).unwrap(), Command::Probe);
+        assert_eq!(
+            parse(&args(&["--capture-full"])).unwrap(),
+            Command::CaptureFull
+        );
+        assert_eq!(parse(&args(&["-V"])).unwrap(), Command::Version);
+        assert_eq!(parse(&args(&["-h"])).unwrap(), Command::Help);
+    }
+
+    #[test]
+    fn rejects_unknown_and_conflicting_args() {
+        assert!(parse(&args(&["--nope"])).is_err());
+        assert!(parse(&args(&["--probe", "--capture-full"])).is_err());
+    }
+
+    #[test]
+    fn crop_extracts_sub_rect() {
+        // 2x2 帧，origin (-10, -20)，每像素 RGBA 编号 1..=4。
+        let rgba: Vec<u8> = (1..=16u8).collect();
+        let (width, height, out) =
+            crop_rgba(2, 2, -10, -20, &rgba, PhysicalRect::new(-10, -20, 1, 1)).unwrap();
+        assert_eq!((width, height), (1, 1));
+        assert_eq!(out, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn crop_handles_negative_origin_and_clipping() {
+        // 2x2 帧，origin (-5, -5)：请求从 (-6,-6) 起 2x2，应被裁到帧内左上 1x1。
+        let rgba: Vec<u8> = (1..=16u8).collect();
+        let (width, height, out) =
+            crop_rgba(2, 2, -5, -5, &rgba, PhysicalRect::new(-6, -6, 2, 2)).unwrap();
+        assert_eq!((width, height), (1, 1));
+        assert_eq!(out, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn parses_rect_spec() {
+        assert_eq!(
+            parse_rect("100,200,300,400"),
+            Some(PhysicalRect::new(100, 200, 300, 400))
+        );
+        assert_dbg_none(parse_rect("100,200"));
+        assert_dbg_none(parse_rect("0,0,0,10"));
+        assert_dbg_none(parse_rect("a,b,c,d"));
+    }
+
+    fn assert_dbg_none(value: Option<PhysicalRect>) {
+        assert!(value.is_none());
+    }
+
+    #[test]
+    fn bmp_has_expected_header_and_size() {
+        let image = RawImage::from_rgba(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let dir = std::env::temp_dir().join(format!("pinframe-bmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("probe.bmp");
+
+        write_bmp(&path, &image).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(&bytes[0..2], b"BM");
+        assert_eq!(bytes.len(), 54 + 8);
+        assert_eq!(bytes[18..22], 2u32.to_le_bytes(), "宽度");
+        assert_eq!(bytes[22..26], 1u32.to_le_bytes(), "高度");
+        assert_eq!(bytes[28..30], 32u16.to_le_bytes(), "位深");
+        // 唯一一行，像素按 BGR 倒序写入。
+        assert_eq!(&bytes[54..], &[3, 2, 1, 255, 7, 6, 5, 255]);
+    }
+
+    #[test]
+    fn crop_rejects_disjoint_or_bad_length() {
+        let rgba: Vec<u8> = (1..=16u8).collect();
+        assert!(
+            crop_rgba(2, 2, 0, 0, &rgba, PhysicalRect::new(100, 100, 4, 4)).is_none(),
+            "完全不相交应返回 None"
+        );
+        assert!(
+            crop_rgba(2, 2, 0, 0, &rgba[..12], PhysicalRect::new(0, 0, 1, 1)).is_none(),
+            "长度不符应拒绝"
+        );
+    }
+}

@@ -173,6 +173,49 @@ impl PhysicalRect {
     }
 }
 
+/// 屏幕坐标系里的点（原点 = 主屏左上角，可为负）。规格书 §3.1 的 `ScreenSpace`。
+///
+/// 用 newtype 而不是裸 `PhysicalPoint`：两个空间混用是多屏 bug 的唯一来源，
+/// 让编译器替人检查。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct ScreenPoint(pub PhysicalPoint);
+
+/// 冻结帧坐标系里的点（原点 = 虚拟桌面包围盒左上角，恒非负）。§3.1 的 `FrameSpace`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct FramePoint(pub PhysicalPoint);
+
+impl ScreenPoint {
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self(PhysicalPoint::new(x, y))
+    }
+
+    /// 虚拟桌面包围盒左上角（ScreenSpace）→ 帧内坐标。
+    pub fn to_frame(self, origin: PhysicalPoint) -> FramePoint {
+        FramePoint(self.0.offset(-origin.x, -origin.y))
+    }
+}
+
+impl FramePoint {
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self(PhysicalPoint::new(x, y))
+    }
+
+    /// 帧内坐标 → 屏幕坐标。
+    pub fn to_screen(self, origin: PhysicalPoint) -> ScreenPoint {
+        ScreenPoint(self.0.offset(origin.x, origin.y))
+    }
+}
+
+/// 矩形版本：`ScreenSpace` → `FrameSpace`。
+pub fn screen_rect_to_frame(rect: PhysicalRect, origin: PhysicalPoint) -> PhysicalRect {
+    rect.offset(-origin.x, -origin.y)
+}
+
+/// 矩形版本：`FrameSpace` → `ScreenSpace`。
+pub fn frame_rect_to_screen(rect: PhysicalRect, origin: PhysicalPoint) -> PhysicalRect {
+    rect.offset(origin.x, origin.y)
+}
+
 impl fmt::Display for PhysicalRect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{},{} {}x{}", self.x, self.y, self.width, self.height)
@@ -233,6 +276,53 @@ mod tests {
     fn offset_saturates_at_limits() {
         let rect = PhysicalRect::new(i32::MAX - 2, 0, 10, 10);
         assert_eq!(rect.offset(10, 0).x, i32::MAX);
+    }
+
+    #[test]
+    fn screen_frame_points_roundtrip_with_negative_origin() {
+        // 副屏在左：虚拟桌面原点为负，这正是"原点打架"最容易出错的场景。
+        let origin = PhysicalPoint::new(-1920, -200);
+        for point in [
+            ScreenPoint::new(-1920, -200),
+            ScreenPoint::new(0, 0),
+            ScreenPoint::new(2560, 1440),
+        ] {
+            let frame = point.to_frame(origin);
+            assert_eq!(frame.to_screen(origin), point);
+        }
+        let frame = ScreenPoint::new(-1920, -200).to_frame(origin);
+        assert_eq!(frame, FramePoint::new(0, 0), "包围盒左上角对应帧内 (0,0)");
+    }
+
+    #[test]
+    fn screen_frame_rects_roundtrip() {
+        let origin = PhysicalPoint::new(-1920, 0);
+        let screen_rect = PhysicalRect::new(-1000, 100, 800, 600);
+        let frame = screen_rect_to_frame(screen_rect, origin);
+        assert_eq!(frame, PhysicalRect::new(920, 100, 800, 600));
+        assert_eq!(frame_rect_to_screen(frame, origin), screen_rect);
+    }
+
+    #[test]
+    fn rect_accessors_and_containment() {
+        let rect = PhysicalRect::new(10, 20, 100, 50);
+        assert_eq!(rect.size(), PhysicalSize::new(100, 50));
+        assert_eq!(rect.origin(), PhysicalPoint::new(10, 20));
+        assert_eq!(
+            PhysicalRect::from_point_size(PhysicalPoint::ORIGIN, rect.size()),
+            PhysicalRect::new(0, 0, 100, 50)
+        );
+        assert!(rect.contains_rect(PhysicalRect::new(20, 30, 10, 10)));
+        assert!(!rect.contains_rect(PhysicalRect::new(20, 30, 200, 10)));
+        assert!(!rect.contains_rect(PhysicalRect::ZERO), "空矩形不算被包含");
+    }
+
+    #[test]
+    fn display_matches_spec_format() {
+        assert_eq!(
+            PhysicalRect::new(-12, 34, 640, 480).to_string(),
+            "-12,34 640x480"
+        );
     }
 
     #[test]

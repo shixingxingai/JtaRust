@@ -8,6 +8,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+pinframe-core.workspace = true
 pinframe-platform.workspace = true
 pinframe-ui.workspace = true
 pinframe-win.workspace = true

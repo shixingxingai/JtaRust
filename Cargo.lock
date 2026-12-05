@@ -942,6 +942,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "directories",
+ "pinframe-core",
  "pinframe-platform",
  "pinframe-ui",
  "pinframe-win",
@@ -960,6 +961,7 @@ version = "0.1.0"
 name = "pinframe-platform"
 version = "0.1.0"
 dependencies = [
+ "pinframe-core",
  "thiserror 2.0.21",
 ]
 
@@ -976,7 +978,10 @@ dependencies = [
 name = "pinframe-win"
 version = "0.1.0"
 dependencies = [
+ "pinframe-core",
  "pinframe-platform",
+ "tracing",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

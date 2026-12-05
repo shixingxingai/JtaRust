@@ -5,4 +5,7 @@
 
 pub mod geom;
 
-pub use geom::{PhysicalPoint, PhysicalRect, PhysicalSize};
+pub use geom::{
+    FramePoint, PhysicalPoint, PhysicalRect, PhysicalSize, ScreenPoint, frame_rect_to_screen,
+    screen_rect_to_frame,
+};

@@ -8,4 +8,5 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+pinframe-core.workspace = true
 thiserror.workspace = true

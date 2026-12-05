@@ -9,3 +9,7 @@ publish = false
 
 [dependencies]
 pinframe-platform.workspace = true
+pinframe-core.workspace = true
+
+tracing.workspace = true
+windows-sys.workspace = true

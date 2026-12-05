@@ -1,5 +1,6 @@
 //! 应用装配层：配置、日志、平台后端与 UI 的接线。
 
+pub mod cli;
 pub mod config;
 pub mod logging;
 pub mod paths;
@@ -27,8 +28,23 @@ pub fn run() -> Result<()> {
     let backend = pinframe_win::WinBackend::new();
     info!(backend = backend.name(), "平台后端就绪");
 
-    if let Err(err) = backend.monitors() {
-        warn!(%err, "显示器信息暂不可用（M1 接入 Win32）");
+    match backend.monitors() {
+        Ok(monitors) => {
+            info!(count = monitors.len(), "枚举到显示器");
+            for monitor in &monitors {
+                debug!(
+                    id = format_args!("0x{:08x}", monitor.id),
+                    width = monitor.width,
+                    height = monitor.height,
+                    x = monitor.x,
+                    y = monitor.y,
+                    scale = monitor.scale,
+                    primary = monitor.primary,
+                    "显示器"
+                );
+            }
+        }
+        Err(err) => warn!(%err, "显示器信息暂不可用"),
     }
 
     let options = pinframe_ui::UiOptions::new("Pinframe").with_size(960, 640);
