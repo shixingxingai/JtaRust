@@ -29,6 +29,9 @@ pub struct FrozenFrame {
     pub origin_x: i32,
     pub origin_y: i32,
     pub rgba: Arc<[u8]>,
+    /// 各显示器的 `ScreenSpace` 矩形。`Ctrl+Shift+A` 按光标所在屏选全屏要用（CAP-06）；
+    /// 为空时退化为「整块虚拟桌面」，不影响其他功能。
+    pub monitors: Vec<PhysicalRect>,
 }
 
 impl FrozenFrame {
@@ -39,7 +42,14 @@ impl FrozenFrame {
             origin_x,
             origin_y,
             rgba,
+            monitors: Vec::new(),
         }
+    }
+
+    /// 带上显示器矩形（CAP-06 的按屏全选需要它）。
+    pub fn with_monitors(mut self, monitors: Vec<PhysicalRect>) -> Self {
+        self.monitors = monitors;
+        self
     }
 
     pub fn bounds(&self) -> PhysicalRect {
@@ -49,6 +59,7 @@ impl FrozenFrame {
 
 impl From<CapturedFrame> for FrozenFrame {
     fn from(frame: CapturedFrame) -> Self {
+        let monitors = frame.monitors.iter().map(|m| m.bounds()).collect();
         Self::new(
             frame.width,
             frame.height,
@@ -56,6 +67,7 @@ impl From<CapturedFrame> for FrozenFrame {
             frame.origin_y,
             frame.rgba,
         )
+        .with_monitors(monitors)
     }
 }
 
@@ -144,6 +156,23 @@ struct Overlay {
 impl Overlay {
     fn selection_local(&self) -> Option<PhysicalRect> {
         self.selection
+    }
+
+    /// 选中光标所在显示器的整块区域（CAP-06）。显示器信息缺失时退化为整个冻结帧。
+    fn select_monitor(&mut self) {
+        let screen_point = pinframe_core::geom::PhysicalPoint::new(
+            self.frame.origin_x + self.cursor.0,
+            self.frame.origin_y + self.cursor.1,
+        );
+        let target = monitor_containing(&self.frame.monitors, screen_point)
+            .and_then(|rect| rect.intersection(self.frame.bounds()))
+            .unwrap_or_else(|| self.frame.bounds());
+        self.selection = Some(PhysicalRect::new(
+            target.x - self.frame.origin_x,
+            target.y - self.frame.origin_y,
+            target.width,
+            target.height,
+        ));
     }
 
     /// 方向键微调整块选区（Shift 步长 10，与 §5.6 一致）。
@@ -352,11 +381,25 @@ impl ApplicationHandler for Overlay {
                     Key::Named(NamedKey::ArrowRight) if pressed => self.move_selection(step, 0),
                     Key::Named(NamedKey::ArrowUp) if pressed => self.move_selection(0, -step),
                     Key::Named(NamedKey::ArrowDown) if pressed => self.move_selection(0, step),
+                    // Ctrl+C 与 Enter 等价（§5.6 第 1 条：完成并复制）。
+                    // `Ctrl+S`（另存为）要文件对话框，随 M5 的 FileDialog 一起做。
+                    Key::Character(text)
+                        if pressed && control && text.eq_ignore_ascii_case("c") =>
+                    {
+                        if let Some(rect) = self.selection_screen() {
+                            self.finish(event_loop, Outcome::Selected(rect));
+                        }
+                    }
                     Key::Character(text)
                         if pressed && control && text.eq_ignore_ascii_case("a") =>
                     {
-                        self.selection =
-                            Some(PhysicalRect::new(0, 0, self.frame.width, self.frame.height));
+                        if shift {
+                            // CAP-06：Ctrl+Shift+A = 光标所在显示器的全屏。
+                            self.select_monitor();
+                        } else {
+                            self.selection =
+                                Some(PhysicalRect::new(0, 0, self.frame.width, self.frame.height));
+                        }
                         self.request_redraw();
                     }
                     _ => {}
@@ -393,6 +436,14 @@ fn clamp_rect(rect: PhysicalRect, size: (NonZeroU32, NonZeroU32)) -> PhysicalRec
         rect.width,
         rect.height,
     )
+}
+
+/// 命中光标所在的显示器矩形。多屏重叠区域取第一个（枚举顺序已按坐标排序）。
+fn monitor_containing(
+    monitors: &[PhysicalRect],
+    point: pinframe_core::geom::PhysicalPoint,
+) -> Option<PhysicalRect> {
+    monitors.iter().copied().find(|rect| rect.contains(point))
 }
 
 fn clamp(value: i64, limit: u32) -> i32 {
@@ -673,6 +724,63 @@ mod tests {
         compositor.compose(&mut out, None, (195, 195));
         // 盒子起点 = 195 - 16 - 120 = 59
         assert_eq!(out[59 * 200 + 59], BORDER_COLOR);
+    }
+
+    #[test]
+    fn monitor_containing_picks_the_right_screen() {
+        let monitors = [
+            PhysicalRect::new(0, 0, 1920, 1080),
+            PhysicalRect::new(-1920, 0, 1920, 1080),
+        ];
+        let point = |x, y| pinframe_core::geom::PhysicalPoint::new(x, y);
+        assert_eq!(
+            monitor_containing(&monitors, point(-100, 50)),
+            Some(PhysicalRect::new(-1920, 0, 1920, 1080)),
+            "副屏在左，负坐标也要命中"
+        );
+        assert_eq!(
+            monitor_containing(&monitors, point(10, 10)),
+            Some(PhysicalRect::new(0, 0, 1920, 1080))
+        );
+        assert_eq!(monitor_containing(&monitors, point(5000, 0)), None);
+    }
+
+    #[test]
+    fn frozen_frame_from_capture_collects_monitors() {
+        let frame = pinframe_platform::CapturedFrame {
+            width: 3840,
+            height: 1080,
+            origin_x: -1920,
+            origin_y: 0,
+            rgba: Arc::from(vec![0u8; 3840 * 1080 * 4].into_boxed_slice()),
+            monitors: vec![
+                pinframe_platform::MonitorInfo {
+                    id: 1,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale: 1.0,
+                    primary: true,
+                    name: None,
+                },
+                pinframe_platform::MonitorInfo {
+                    id: 2,
+                    x: -1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale: 1.0,
+                    primary: false,
+                    name: None,
+                },
+            ],
+            backend: pinframe_platform::CaptureBackend::Wgc,
+            captured_at: std::time::Instant::now(),
+        };
+        let frozen = FrozenFrame::from(frame);
+        assert_eq!(frozen.monitors.len(), 2);
+        assert_eq!(frozen.monitors[1], PhysicalRect::new(-1920, 0, 1920, 1080));
     }
 
     #[test]

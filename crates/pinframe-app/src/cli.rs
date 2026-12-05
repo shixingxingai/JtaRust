@@ -250,13 +250,8 @@ fn capture_overlay() -> Result<i32> {
     let backend = backend_from_config()?;
 
     let frame = capture_once(&backend)?;
-    let frozen = pinframe_ui::overlay::FrozenFrame::new(
-        frame.width,
-        frame.height,
-        frame.origin_x,
-        frame.origin_y,
-        frame.rgba.clone(),
-    );
+    // 带上显示器矩形：覆盖层里 `Ctrl+Shift+A` 要按光标所在屏全选（CAP-06）。
+    let frozen = pinframe_ui::overlay::FrozenFrame::from(frame.clone());
 
     let started = std::time::Instant::now();
     let outcome = pinframe_ui::overlay::run(frozen).context("覆盖层运行失败")?;
