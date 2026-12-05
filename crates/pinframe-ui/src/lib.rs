@@ -3,6 +3,8 @@
 //! 约束：本 crate 只依赖 winit（M1 起加 wgpu/egui），
 //! 不出现 `windows::` / `HWND` / `VK_*`；平台特化行为走 trait。
 
+pub mod overlay;
+
 use anyhow::Context;
 use tracing::{info, warn};
 use winit::application::ApplicationHandler;

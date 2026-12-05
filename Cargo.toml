@@ -38,6 +38,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ] }
 tracing-appender = "0.2"
 winit = "0.30"
+# M1 覆盖层先用 CPU 提交（softbuffer），把交互跑通；M3 需要 shader（马赛克/模糊）时
+# 再换 wgpu，替换面只在 pinframe-ui::overlay。
+softbuffer = "0.4"
 
 # Windows API。固定在 0.52（= winit 已使用的版本线）：0.59+ 改用 raw-dylib 链接，
 # 在本机的 GNU 工具链下会调 dlltool 失败（规格书 §7.1 / 风险 R16）。

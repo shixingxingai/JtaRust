@@ -8,6 +8,10 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+pinframe-core.workspace = true
+pinframe-platform.workspace = true
+
 anyhow.workspace = true
+softbuffer.workspace = true
 tracing.workspace = true
 winit.workspace = true

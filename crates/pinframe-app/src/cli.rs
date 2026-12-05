@@ -17,6 +17,7 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Command {
     Gui,
     Probe,
+    Capture,
     CaptureFull,
     Version,
     Help,
@@ -29,6 +30,7 @@ pub fn parse(args: &[String]) -> std::result::Result<Command, String> {
     for arg in args {
         let parsed = match arg.as_str() {
             "--probe" => Command::Probe,
+            "--capture" => Command::Capture,
             "--capture-full" => Command::CaptureFull,
             "--version" | "-V" => Command::Version,
             "--help" | "-h" => Command::Help,
@@ -40,6 +42,7 @@ pub fn parse(args: &[String]) -> std::result::Result<Command, String> {
                 "一次只能指定一个模式（已有 {}，又给了 {arg}）",
                 match previous {
                     Command::Probe => "--probe",
+                    Command::Capture => "--capture",
                     Command::CaptureFull => "--capture-full",
                     Command::Version => "--version",
                     Command::Help => "--help",
@@ -84,6 +87,7 @@ pub fn run() -> Result<i32> {
             Ok(0)
         }
         Command::Probe => probe(),
+        Command::Capture => capture_overlay(),
         Command::CaptureFull => capture_full(),
     }
 }
@@ -96,6 +100,7 @@ fn print_help() {
          \n\
          不带参数            启动界面（当前 M1：仅空窗口）\n\
          --probe             打印显示器/虚拟桌面信息，实测一次抓屏耗时\n\
+         --capture           冻结屏幕并打开选区覆盖层（等同按 F1），回车/松手复制\n\
          --capture-full      截取光标所在显示器并复制到剪贴板（不进覆盖层）\n\
          --reset-config      删除配置文件后使用默认设置\n\
          --version, -V       打印版本\n\
@@ -198,6 +203,54 @@ fn probe() -> Result<i32> {
         Err(err) => println!("剪贴板：读取失败（{err}）"),
     }
 
+    Ok(0)
+}
+
+/// 冻结屏幕 → 覆盖层选区 → 裁剪 → 剪贴板。等价于规格书的 CAP-01/CAP-03 交互，
+/// 只是触发方式暂时是命令行（全局热键在 M5）。
+fn capture_overlay() -> Result<i32> {
+    let _guard = init_logging()?;
+    let backend = WinBackend::new();
+
+    let frame = capture_once(&backend)?;
+    let frozen = pinframe_ui::overlay::FrozenFrame::new(
+        frame.width,
+        frame.height,
+        frame.origin_x,
+        frame.origin_y,
+        frame.rgba.clone(),
+    );
+
+    let started = std::time::Instant::now();
+    let outcome = pinframe_ui::overlay::run(frozen).context("覆盖层运行失败")?;
+    let rect = match outcome {
+        pinframe_ui::overlay::Outcome::Cancelled => {
+            println!("已取消（未写入剪贴板）");
+            return Ok(0);
+        }
+        pinframe_ui::overlay::Outcome::Selected(rect) => rect,
+    };
+
+    let (width, height, rgba) = crop_rgba(
+        frame.width,
+        frame.height,
+        frame.origin_x,
+        frame.origin_y,
+        &frame.rgba,
+        rect,
+    )
+    .with_context(|| format!("选区 {rect} 不在冻结帧 {} 内", frame.bounds()))?;
+    let image = RawImage::from_rgba(width, height, rgba).context("裁剪结果长度不一致")?;
+    backend.write_image(&image).context("写入剪贴板失败")?;
+
+    println!(
+        "已复制选区：{}x{} @({}, {})，覆盖层用时 {} ms",
+        width,
+        height,
+        rect.x,
+        rect.y,
+        started.elapsed().as_millis()
+    );
     Ok(0)
 }
 
@@ -367,6 +420,7 @@ mod tests {
     fn rejects_unknown_and_conflicting_args() {
         assert!(parse(&args(&["--nope"])).is_err());
         assert!(parse(&args(&["--probe", "--capture-full"])).is_err());
+        assert!(parse(&args(&["--capture", "--capture-full"])).is_err());
     }
 
     #[test]

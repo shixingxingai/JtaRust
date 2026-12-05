@@ -19,11 +19,12 @@
 | 显示器枚举 + 虚拟桌面几何 | ✅ M1（部分） |
 | GDI 截屏（`BitBlt`） | ✅ M1（部分，WGC 未接入） |
 | 剪贴板 `CF_DIBV5` 写 / 读 | ✅ M1（部分，PNG 补写未做） |
-| 命令行 `--capture-full` / `--probe` | ✅ M1（部分） |
+| 命令行 `--capture` / `--capture-full` / `--probe` | ✅ M1（部分） |
+| 覆盖层：压暗 + 选区 + 复制（softbuffer 临时后端） | ✅ M1（部分） |
 | 工具链固定（`rust-toolchain.toml`） | ✅ M0 |
 | CI 门禁（fmt / clippy / test / arch / privacy / 覆盖率 / deny） | ✅ M0 |
 | 屏幕捕获：WGC 逐屏 + 拼接、自适应降级 | ⬜ M1（剩余） |
-| 覆盖层预创建、选区、放大镜 | ⬜ M1–M2 |
+| 放大镜、尺寸标签、工具栏 | ⬜ M1–M2 |
 | 标注引擎 | ⬜ M3 |
 | 贴图窗口 | ⬜ M4 |
 | 热键、托盘、设置 | ⬜ M5 |
@@ -42,6 +43,7 @@ cargo run -p pinframe-app
 命令行模式（不建窗口，跑完即退）：
 
 ```bash
+cargo run -p pinframe-app -- --capture        # 冻结屏幕 + 选区覆盖层（Esc/右键取消，Enter/松手复制）
 cargo run -p pinframe-app -- --probe          # 显示器/虚拟桌面信息 + 实测一次抓屏耗时
 cargo run -p pinframe-app -- --capture-full   # 截当前显示器并复制到剪贴板
 cargo run -p pinframe-app -- --version
