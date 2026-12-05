@@ -5,10 +5,15 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use pinframe_platform::CapturePreference;
 use serde::{Deserialize, Serialize};
 
 /// 配置结构变更时递增，并在 `migrate` 中补迁移逻辑。
-pub const CURRENT_CONFIG_VERSION: u32 = 1;
+///
+/// v2：补 `capture.backend` / `capture.wgc_slow_threshold_ms` / `pin.max_total_megapixels` /
+/// `hotkeys.capture_full` / `hotkeys.open_settings`（M1 新增，加字段本身向后兼容，
+/// 但老文件不会自动写出新键，用户就发现不了这些开关——迁移时顺手重写一次）。
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -87,7 +92,7 @@ impl Config {
     }
 
     fn migrate(mut self) -> Self {
-        if self.config_version == 0 {
+        if self.config_version < CURRENT_CONFIG_VERSION {
             self.config_version = CURRENT_CONFIG_VERSION;
         }
         if self.config_version > CURRENT_CONFIG_VERSION {
@@ -143,6 +148,10 @@ pub struct CaptureConfig {
     pub include_cursor: bool,
     pub magnifier_zoom: u8,
     pub auto_copy_on_enter: bool,
+    /// `auto` | `wgc` | `gdi`（§9.1 / §9.6）。写错时按 `auto` 处理并告警。
+    pub backend: String,
+    /// 连续 3 次 WGC 首帧超过这个值，下一次直接走 GDI（§9.1）。
+    pub wgc_slow_threshold_ms: u64,
 }
 
 impl Default for CaptureConfig {
@@ -151,7 +160,22 @@ impl Default for CaptureConfig {
             include_cursor: false,
             magnifier_zoom: 8,
             auto_copy_on_enter: true,
+            backend: "auto".into(),
+            wgc_slow_threshold_ms: 90,
         }
+    }
+}
+
+impl CaptureConfig {
+    /// 把配置字符串翻译成平台层能用的枚举。未知值回退 `auto`，不静默改用户的文件。
+    pub fn preference(&self) -> CapturePreference {
+        CapturePreference::parse(&self.backend).unwrap_or_else(|| {
+            tracing::warn!(
+                value = %self.backend,
+                "capture.backend 取值无效（应为 auto / wgc / gdi），本次按 auto 处理"
+            );
+            CapturePreference::Auto
+        })
     }
 }
 
@@ -205,6 +229,8 @@ pub struct PinConfig {
     pub default_opacity: f32,
     pub shadow: bool,
     pub max_windows: u32,
+    /// 贴图总像素预算（§9.4）。64 MP ≈ 7 张 4K，满载 CPU+显存约 640 MB。
+    pub max_total_megapixels: u32,
     pub scale_step: f32,
 }
 
@@ -214,6 +240,7 @@ impl Default for PinConfig {
             default_opacity: 1.0,
             shadow: true,
             max_windows: 64,
+            max_total_megapixels: 64,
             scale_step: 0.1,
         }
     }
@@ -244,6 +271,8 @@ pub struct HotkeyConfig {
     pub repeat_last: String,
     pub pin_clipboard: String,
     pub toggle_pins: String,
+    pub capture_full: String,
+    pub open_settings: String,
 }
 
 impl Default for HotkeyConfig {
@@ -253,6 +282,8 @@ impl Default for HotkeyConfig {
             repeat_last: "Shift+F1".into(),
             pin_clipboard: "F3".into(),
             toggle_pins: "Ctrl+Shift+F3".into(),
+            capture_full: "Ctrl+Shift+A".into(),
+            open_settings: "Ctrl+Shift+S".into(),
         }
     }
 }
@@ -329,6 +360,26 @@ mod tests {
     }
 
     #[test]
+    fn capture_backend_defaults_and_falls_back_to_auto() {
+        let config = Config::default();
+        assert_eq!(config.capture.preference(), CapturePreference::Auto);
+        assert_eq!(config.capture.wgc_slow_threshold_ms, 90);
+        assert_eq!(config.pin.max_total_megapixels, 64);
+        assert_eq!(config.hotkeys.capture_full, "Ctrl+Shift+A");
+        assert_eq!(config.hotkeys.open_settings, "Ctrl+Shift+S");
+
+        let mut config = Config::default();
+        config.capture.backend = "GDI".into();
+        assert_eq!(config.capture.preference(), CapturePreference::Gdi);
+        config.capture.backend = "dxgi".into();
+        assert_eq!(
+            config.capture.preference(),
+            CapturePreference::Auto,
+            "未知取值回退 auto，不 panic"
+        );
+    }
+
+    #[test]
     fn missing_fields_fall_back_to_defaults() {
         let dir = TempDir::new();
         let path = dir.path().join("config.toml");
@@ -342,5 +393,11 @@ mod tests {
 
         assert_eq!(config.general.language, "en-US");
         assert_eq!(config.hotkeys.pin_clipboard, "F3");
+        assert_eq!(config.config_version, CURRENT_CONFIG_VERSION);
+        // v1 → v2 的迁移要顺手把新键写进文件，否则用户看不到这些开关。
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("backend = \"auto\""), "{text}");
+        assert!(text.contains("max_total_megapixels"), "{text}");
+        assert!(text.contains("capture_full"), "{text}");
     }
 }

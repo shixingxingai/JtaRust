@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use pinframe_core::geom::PhysicalRect;
-use pinframe_platform::{ClipboardImage, Pointer, RawImage, ScreenCapture};
-use pinframe_win::WinBackend;
+use pinframe_platform::{CapturePreference, ClipboardImage, Pointer, RawImage, ScreenCapture};
+use pinframe_win::{WinBackend, WinOptions};
 
 /// 等一次抓取的上限。4K 三屏在慢机上也要几秒余量，超过就是真的卡住了。
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -114,12 +114,33 @@ fn init_logging() -> Result<crate::logging::LogGuard> {
     crate::logging::init(&dir)
 }
 
+/// 按配置装配后端（`[capture] backend` / `include_cursor` / 降级阈值）。
+fn backend_from_config() -> Result<WinBackend> {
+    let path = crate::paths::config_path()?;
+    let config = crate::config::Config::load_or_create(&path)?;
+    Ok(WinBackend::with_options(WinOptions {
+        preference: config.capture.preference(),
+        include_cursor: config.capture.include_cursor,
+        wgc_slow_threshold: Duration::from_millis(config.capture.wgc_slow_threshold_ms.max(1)),
+    }))
+}
+
 fn probe() -> Result<i32> {
     let _guard = init_logging()?;
-    let backend = WinBackend::new();
+    let backend = backend_from_config()?;
 
     let monitors = backend.monitors().context("枚举显示器失败")?;
     println!("平台后端：{}", backend.name());
+    println!("抓取偏好：{}", backend.options().preference);
+
+    // 预热与计时分开：冷启动（COM + D3D11 + interop）约 150 ms，不该算进热键路径。
+    if backend.options().preference != CapturePreference::Gdi {
+        let warm = std::time::Instant::now();
+        match backend.warm_up() {
+            Ok(()) => println!("WGC 预热：ok，用时 {} ms", warm.elapsed().as_millis()),
+            Err(err) => println!("WGC 预热：失败（{err}），抓取将走 GDI"),
+        }
+    }
     println!("显示器：{} 台", monitors.len());
     for monitor in &monitors {
         println!(
@@ -165,6 +186,17 @@ fn probe() -> Result<i32> {
         elapsed.as_millis()
     );
 
+    // 第二次抓取才是热键真实会走的路（含 WGC 会话重建，不含线程启动与设备创建）。
+    let warm = std::time::Instant::now();
+    let second = capture_once(&backend)?;
+    println!(
+        "热路径（第二次抓取）：{} ms，后端={}，尺寸 {}x{}",
+        warm.elapsed().as_millis(),
+        second.backend,
+        second.width,
+        second.height
+    );
+
     let cursor = backend.cursor_position()?;
     if let Some(monitor) = backend.monitor_at(cursor)? {
         println!(
@@ -198,7 +230,12 @@ fn probe() -> Result<i32> {
 
     // 顺带自检剪贴板通道：`--capture-full` 之后跑一次 probe 就能确认 DIB 写进去又能读回来。
     match backend.read_image() {
-        Ok(Some(image)) => println!("剪贴板：有图 {}x{}", image.width, image.height),
+        Ok(Some(image)) => println!(
+            "剪贴板：有图 {}x{}，PNG 格式={}",
+            image.width,
+            image.height,
+            if backend.has_png() { "有" } else { "无" }
+        ),
         Ok(None) => println!("剪贴板：当前无 CF_DIBV5 图片"),
         Err(err) => println!("剪贴板：读取失败（{err}）"),
     }
@@ -210,7 +247,7 @@ fn probe() -> Result<i32> {
 /// 只是触发方式暂时是命令行（全局热键在 M5）。
 fn capture_overlay() -> Result<i32> {
     let _guard = init_logging()?;
-    let backend = WinBackend::new();
+    let backend = backend_from_config()?;
 
     let frame = capture_once(&backend)?;
     let frozen = pinframe_ui::overlay::FrozenFrame::new(
@@ -242,6 +279,8 @@ fn capture_overlay() -> Result<i32> {
     .with_context(|| format!("选区 {rect} 不在冻结帧 {} 内", frame.bounds()))?;
     let image = RawImage::from_rgba(width, height, rgba).context("裁剪结果长度不一致")?;
     backend.write_image(&image).context("写入剪贴板失败")?;
+    // 进程即将退出，必须等 PNG 补写落袋，否则线程被直接杀掉（§9.5 双格式）。
+    backend.flush_async();
 
     println!(
         "已复制选区：{}x{} @({}, {})，覆盖层用时 {} ms",
@@ -256,7 +295,7 @@ fn capture_overlay() -> Result<i32> {
 
 fn capture_full() -> Result<i32> {
     let _guard = init_logging()?;
-    let backend = WinBackend::new();
+    let backend = backend_from_config()?;
 
     let frame = capture_once(&backend)?;
     let cursor = backend.cursor_position()?;
@@ -277,9 +316,10 @@ fn capture_full() -> Result<i32> {
     let image =
         RawImage::from_rgba(width, height, rgba).context("裁剪结果长度不一致（内部错误）")?;
     backend.write_image(&image).context("写入剪贴板失败")?;
+    backend.flush_async();
 
     println!(
-        "已复制到剪贴板：{}x{}（裁剪 + 写 DIB 用时 {} ms）",
+        "已复制到剪贴板：{}x{}（裁剪 + 写 DIB + PNG 补写用时 {} ms）",
         width,
         height,
         started.elapsed().as_millis()

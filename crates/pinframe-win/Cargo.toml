@@ -13,23 +13,7 @@ pinframe-core.workspace = true
 
 tracing.workspace = true
 windows-sys.workspace = true
-
-# S0 spike 用：只在开发期验证 WGC（WinRT Graphics Capture）。
-# 生产路径暂时仍走 windows-sys 0.52；验证通过后再决定是否整体迁移到 windows crate。
-[dev-dependencies]
-windows = { version = "0.61", features = [
-    "Foundation",
-    "Graphics_Capture",
-    "Graphics_DirectX",
-    "Graphics_DirectX_Direct3D11",
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
-    "Win32_System_WinRT",
-    "Win32_System_WinRT_Direct3D11",
-    "Win32_System_WinRT_Graphics_Capture",
-    "Win32_UI_HiDpi",
-] }
+# WGC 走 WinRT，必须用 `windows`；Win32 部分（GDI/剪贴板/显示器）仍在 windows-sys 上，
+# 两套绑定的取舍见根 Cargo.toml 与规格书 §7.1。
+windows.workspace = true
+png.workspace = true

@@ -54,6 +54,31 @@ windows-sys = { version = "0.52", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# WGC（Windows.Graphics.Capture）是 WinRT API，`windows-sys` 只覆盖 Win32，拿不到
+# `GraphicsCaptureItem` 这类类型，所以 WGC 那一条路径用官方 `windows` crate。
+# 两套绑定都只在 `pinframe-win` 内部使用，导出边界不受影响（§7.1 的说明）。
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# 剪贴板 PNG 补写（§9.5）。纯 Rust，无外部 C 依赖。
+png = "0.18"
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

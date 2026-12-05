@@ -25,8 +25,20 @@ pub fn run() -> Result<()> {
     // 路径含 Windows 用户名，只在 debug 级出现；默认 info 级不落盘（PRIVACY.md）。
     debug!(path = %config_path.display(), "配置文件位置");
 
-    let backend = pinframe_win::WinBackend::new();
-    info!(backend = backend.name(), "平台后端就绪");
+    let backend = pinframe_win::WinBackend::with_options(pinframe_win::WinOptions {
+        preference: config.capture.preference(),
+        include_cursor: config.capture.include_cursor,
+        wgc_slow_threshold: std::time::Duration::from_millis(
+            config.capture.wgc_slow_threshold_ms.max(1),
+        ),
+    });
+    info!(
+        backend = backend.name(),
+        preference = %backend.options().preference,
+        "平台后端就绪"
+    );
+    // 把 WGC 的 150 ms 冷启动挪到后台，别让它落在第一次热键上（§9.1）。
+    backend.prewarm_async();
 
     match backend.monitors() {
         Ok(monitors) => {

@@ -2,8 +2,8 @@
 
 以 Rust 为基础的截图 + 贴图工具。按 F1 框选、标注、复制；按 F3 把图片钉在屏幕上，可拖动、缩放、调透明度、鼠标穿透。
 
-> 当前处于 **M1（捕获）进行中**：显示器枚举、GDI 截屏、剪贴板 DIB 写读已跑通，
-> 可以在命令行直接截屏；覆盖层/选区/标注/贴图尚未实现。
+> 当前处于 **M1（捕获）收尾**：WGC 主路径（逐屏抓取 + 拼接）与 GDI 降级、剪贴板 DIB+PNG 双格式、
+> 覆盖层选区/放大镜/键盘微调都已跑通，命令行可直接截屏；标注（M3）、贴图（M4）尚未实现。
 > 规格书见 [`docs/spec.md`](docs/spec.md)。
 
 ## 状态
@@ -12,20 +12,21 @@
 | --- | --- |
 | workspace / CI / 架构检查 | ✅ M0 |
 | 空窗口 + 多显示器信息日志 | ✅ M0 |
-| 几何类型（物理像素 Point/Size/Rect + 8 单测） | ✅ M0 |
-| 配置读写（含损坏备份与迁移钩子） | ✅ M0（字段未补齐，见规格书 §9.6） |
+| 几何类型（物理像素 Point/Size/Rect + 12 单测） | ✅ M0 |
+| 配置读写（含损坏备份与迁移钩子） | ✅ M1（v2 字段齐全） |
 | 日志（按天轮转 + 7 天清理） | ✅ M0 |
 | 平台 trait 目标形态（`Arc<[u8]>` / 异步捕获 / `Pointer`） | ✅ M1（部分） |
 | 显示器枚举 + 虚拟桌面几何 | ✅ M1（部分） |
-| GDI 截屏（`BitBlt`） | ✅ M1（部分，WGC 未接入） |
-| 剪贴板 `CF_DIBV5` 写 / 读 | ✅ M1（部分，PNG 补写未做） |
+| WGC 逐屏抓取 + 拼接（主路径，热路径 20~25 ms） | ✅ M1 |
+| GDI 截屏降级 + 自适应切换 | ✅ M1 |
+| 剪贴板 `CF_DIBV5` + 异步 PNG 双格式 | ✅ M1 |
 | 命令行 `--capture` / `--capture-full` / `--probe` | ✅ M1（部分） |
 | S0 spike：WGC 实测 | ✅ 热路径 9.5 ms（1440p） |
 | S0 spike：Intel 核显透明窗 / 中文 IME | ⬜ 本机无法验证（见 `docs/s0-spike.md`） |
 | 覆盖层：压暗 + 选区 + 放大镜 + 键盘微调 + 复制（softbuffer 临时后端） | ✅ M1（部分） |
 | 工具链固定（`rust-toolchain.toml`） | ✅ M0 |
 | CI 门禁（fmt / clippy / test / arch / privacy / 覆盖率 / deny） | ✅ M0 |
-| 屏幕捕获：WGC 逐屏 + 拼接、自适应降级 | ⬜ M1（剩余） |
+| 覆盖层预创建（§9.1） | ⬜ M1（实测窗口+surface 首帧 40 ms，暂不需要） |
 | 尺寸标签、像素色值文字、工具栏 | ⬜ M2（要文字排版，随 egui） |
 | 标注引擎 | ⬜ M3 |
 | 贴图窗口 | ⬜ M4 |
@@ -46,7 +47,7 @@ cargo run -p pinframe-app
 
 ```bash
 cargo run -p pinframe-app -- --capture        # 冻结屏幕 + 选区覆盖层（拖拽选区，Enter/双击复制，Esc/右键取消）
-cargo run -p pinframe-app -- --probe          # 显示器/虚拟桌面信息 + 实测一次抓屏耗时
+cargo run -p pinframe-app -- --probe          # 显示器/抓取偏好 + 冷/热两次抓屏耗时 + 剪贴板自检
 cargo run -p pinframe-win --example wgc_spike # S0：WGC 首帧/读回耗时实测
 cargo run -p pinframe-app -- --capture-full   # 截当前显示器并复制到剪贴板
 cargo run -p pinframe-app -- --version
@@ -64,6 +65,9 @@ cargo run -p pinframe-app -- --help
 > `rustup override set stable-x86_64-pc-windows-gnu` 降级到 GNU（Rust 自带链接器，无需 MinGW）；
 > **override 优先于工具链文件**，只影响本机。GNU 下部分 `windows-sys`（raw-dylib）版本编不过，
 > 所以依赖版本只认 CI 的 MSVC 结果（规格书 §7.1 / §10.2）。
+>
+> 依赖两套 Windows 绑定：Win32 用 `windows-sys` 0.52，WGC（WinRT）用 `windows` 0.61。
+> 两者都只在 `pinframe-win` 内部，`pinframe-platform` 的 trait 边界不变。
 
 ## 检查
 
@@ -96,7 +100,7 @@ cargo llvm-cov -p pinframe-core -p pinframe-platform --fail-under-lines 70
 crates/
   pinframe-core/       几何、图元、撤销、导出（纯逻辑，可单测）
   pinframe-platform/   平台 trait：捕获、剪贴板、热键、自启、窗口扩展
-  pinframe-win/        Windows 实现（M0 为骨架）
+  pinframe-win/        Windows 实现（WGC/GDI 捕获、剪贴板、显示器）
   pinframe-ui/         窗口与渲染
   pinframe-app/        配置、日志、装配
   pinframe-xtask/      check-arch / check-privacy 等仓库检查
@@ -106,8 +110,10 @@ docs/
 
 ## 数据位置
 
-- 配置：`%APPDATA%\Pinframe\config.toml`
+- 配置：`%APPDATA%\Pinframe\config.toml`（`config_version = 2`，老版本首次加载会自动补键）
 - 日志：`%LOCALAPPDATA%\Pinframe\logs\`（按天轮转，保留 7 天）
+
+抓取后端可在配置里强制：`[capture] backend = "auto" | "wgc" | "gdi"`，阈值 `wgc_slow_threshold_ms = 90`。
 
 本程序**不发起任何网络请求**，详见 [`PRIVACY.md`](PRIVACY.md)。
 

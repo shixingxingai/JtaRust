@@ -55,6 +55,52 @@ impl std::fmt::Display for CaptureBackend {
     }
 }
 
+/// 抓取后端的**配置偏好**（§9.6 `[capture] backend`）。
+///
+/// 与 `CaptureBackend` 分开：后者是「这次实际走了哪条路」，前者是「用户要求走哪条」。
+/// `Auto` 交给平台层做自适应降级（§9.1），`Wgc` / `Gdi` 是排障用的强制项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CapturePreference {
+    #[default]
+    Auto,
+    Wgc,
+    Gdi,
+}
+
+impl CapturePreference {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wgc => "wgc",
+            Self::Gdi => "gdi",
+        }
+    }
+
+    /// 配置里写了不认识的值时返回 `None`，由调用方决定警告还是回退。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "wgc" => Some(Self::Wgc),
+            "gdi" => Some(Self::Gdi),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for CapturePreference {
+    type Err = ();
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(value).ok_or(())
+    }
+}
+
+impl std::fmt::Display for CapturePreference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// 显示器描述。坐标与尺寸均为物理像素（`ScreenSpace`，可为负）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorInfo {
@@ -177,8 +223,19 @@ pub trait Pointer: Send + Sync {
 pub trait ClipboardImage: Send + Sync {
     fn read_image(&self) -> Result<Option<RawImage>>;
 
-    /// 同步写 `CF_DIBV5`（「剪贴板可用」以它为准，§9.5）。
+    /// 同步写 `CF_DIBV5`（「剪贴板可用」以它为准，§9.5），随后异步补写 `PNG`。
     fn write_image(&self, image: &RawImage) -> Result<()>;
+
+    /// 剪贴板上是否已有 `PNG` 格式（§9.5 双格式，`--probe` 用它自检）。
+    ///
+    /// 给默认实现是为了不逼 macOS 实现照搬 Windows 的格式名。
+    fn has_png(&self) -> bool {
+        false
+    }
+
+    /// 等异步补写（PNG 等）落袋。CLI 在进程退出前必须调用，否则后台线程会被直接杀掉；
+    /// GUI 常驻进程不需要。
+    fn flush_async(&self) {}
 }
 
 pub trait HotkeyManager {
@@ -245,5 +302,26 @@ mod tests {
         assert_eq!(frame.bounds(), PhysicalRect::new(-4, 0, 4, 2));
         assert_eq!(frame.backend.as_str(), "gdi");
         assert_eq!(frame.backend.to_string(), "gdi");
+    }
+
+    #[test]
+    fn capture_preference_parses_config_values() {
+        assert_eq!(CapturePreference::default(), CapturePreference::Auto);
+        assert_eq!(
+            CapturePreference::parse("WGC"),
+            Some(CapturePreference::Wgc),
+            "大小写不敏感，手写配置常见大写"
+        );
+        assert_eq!(
+            CapturePreference::parse(" gdi "),
+            Some(CapturePreference::Gdi)
+        );
+        assert_eq!(
+            CapturePreference::parse("auto"),
+            Some(CapturePreference::Auto)
+        );
+        assert_eq!(CapturePreference::parse("dxgi"), None);
+        assert_eq!("wgc".parse::<CapturePreference>().unwrap().as_str(), "wgc");
+        assert!("dxgi".parse::<CapturePreference>().is_err());
     }
 }
