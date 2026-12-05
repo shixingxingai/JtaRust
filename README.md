@@ -20,6 +20,8 @@
 | GDI 截屏（`BitBlt`） | ✅ M1（部分，WGC 未接入） |
 | 剪贴板 `CF_DIBV5` 写 / 读 | ✅ M1（部分，PNG 补写未做） |
 | 命令行 `--capture` / `--capture-full` / `--probe` | ✅ M1（部分） |
+| S0 spike：WGC 实测 | ✅ 热路径 9.5 ms（1440p） |
+| S0 spike：Intel 核显透明窗 / 中文 IME | ⬜ 本机无法验证（见 `docs/s0-spike.md`） |
 | 覆盖层：压暗 + 选区 + 复制（softbuffer 临时后端） | ✅ M1（部分） |
 | 工具链固定（`rust-toolchain.toml`） | ✅ M0 |
 | CI 门禁（fmt / clippy / test / arch / privacy / 覆盖率 / deny） | ✅ M0 |
@@ -45,6 +47,7 @@ cargo run -p pinframe-app
 ```bash
 cargo run -p pinframe-app -- --capture        # 冻结屏幕 + 选区覆盖层（Esc/右键取消，Enter/松手复制）
 cargo run -p pinframe-app -- --probe          # 显示器/虚拟桌面信息 + 实测一次抓屏耗时
+cargo run -p pinframe-win --example wgc_spike # S0：WGC 首帧/读回耗时实测
 cargo run -p pinframe-app -- --capture-full   # 截当前显示器并复制到剪贴板
 cargo run -p pinframe-app -- --version
 cargo run -p pinframe-app -- --help
