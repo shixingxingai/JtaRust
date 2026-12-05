@@ -74,6 +74,10 @@ const BORDER: i32 = 2;
 const ACCENT: u32 = 0x00FF_3B30;
 const BORDER_COLOR: u32 = 0x00FF_FFFF;
 const CROSSHAIR: u32 = 0x0080_8080;
+/// 放大镜：光标周围 15×15 像素、8× 放大（§9.2 的 8×8 邻域放大 8× 的落地版）。
+const MAG_HALF: i32 = 7;
+const MAG_SCALE: i32 = 8;
+const MAG_MARGIN: i32 = 16;
 
 pub fn run(frame: FrozenFrame) -> Result<Outcome> {
     let width = NonZeroU32::new(frame.width).context("冻结帧宽度为 0")?;
@@ -93,8 +97,10 @@ pub fn run(frame: FrozenFrame) -> Result<Outcome> {
         surface: None,
         window: None,
         cursor: (0, 0),
-        anchor: None,
-        current: None,
+        selection: None,
+        drag: None,
+        last_click: None,
+        modifiers: winit::keyboard::ModifiersState::empty(),
         outcome: None,
         autoselect,
         opened: std::time::Instant::now(),
@@ -120,8 +126,11 @@ struct Overlay {
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     window: Option<Arc<Window>>,
     cursor: (i32, i32),
-    anchor: Option<(i32, i32)>,
-    current: Option<(i32, i32)>,
+    selection: Option<PhysicalRect>,
+    drag: Option<Drag>,
+    /// 双击判定（时间 + 位置），只在选区内点击时用。
+    last_click: Option<(std::time::Instant, (i32, i32))>,
+    modifiers: winit::keyboard::ModifiersState,
     outcome: Option<Outcome>,
     /// 自动选区（只给自动化验证用，正常运行时为 `None`）。
     autoselect: Option<PhysicalRect>,
@@ -134,9 +143,14 @@ struct Overlay {
 
 impl Overlay {
     fn selection_local(&self) -> Option<PhysicalRect> {
-        let anchor = self.anchor?;
-        let current = self.current?;
-        rect_from_drag(anchor, current, self.size)
+        self.selection
+    }
+
+    /// 方向键微调整块选区（Shift 步长 10，与 §5.6 一致）。
+    fn move_selection(&mut self, dx: i32, dy: i32) {
+        if let Some(rect) = self.selection {
+            self.selection = Some(clamp_rect(rect.offset(dx, dy), self.size));
+        }
     }
 
     fn selection_screen(&self) -> Option<PhysicalRect> {
@@ -241,13 +255,26 @@ impl ApplicationHandler for Overlay {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (
                     clamp(position.x.round() as i64, self.frame.width),
                     clamp(position.y.round() as i64, self.frame.height),
                 );
-                if self.anchor.is_some() {
-                    self.current = Some(self.cursor);
+                match self.drag {
+                    Some(Drag::Create { anchor }) => {
+                        self.selection = Some(rect_from_drag(anchor, self.cursor, self.size));
+                    }
+                    Some(Drag::Move { grab }) => {
+                        if let Some(rect) = self.selection {
+                            let moved = rect.offset(self.cursor.0 - grab.0, self.cursor.1 - grab.1);
+                            self.selection = Some(clamp_rect(moved, self.size));
+                            self.drag = Some(Drag::Move { grab: self.cursor });
+                        }
+                    }
+                    None => {}
                 }
                 self.request_redraw();
             }
@@ -255,18 +282,41 @@ impl ApplicationHandler for Overlay {
                 let point = self.cursor;
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
-                        self.anchor = Some(point);
-                        self.current = Some(point);
+                        let inside = self.selection.is_some_and(|rect| {
+                            rect.contains(pinframe_core::geom::PhysicalPoint::new(point.0, point.1))
+                        });
+                        if inside {
+                            // 选区内点击：双击直接提交，单击拖动整块。
+                            let now = std::time::Instant::now();
+                            let double = self.last_click.is_some_and(|(when, at)| {
+                                now.duration_since(when) < std::time::Duration::from_millis(400)
+                                    && at == point
+                            });
+                            self.last_click = Some((now, point));
+                            if double {
+                                if let Some(rect) = self.selection_screen() {
+                                    self.finish(event_loop, Outcome::Selected(rect));
+                                }
+                                return;
+                            }
+                            self.drag = Some(Drag::Move { grab: point });
+                        } else {
+                            self.selection = None;
+                            self.drag = Some(Drag::Create { anchor: point });
+                        }
                     }
                     (MouseButton::Left, ElementState::Released) => {
-                        self.anchor = None;
-                        match self.selection_screen() {
-                            // §4.4：空选区（< 2×2）等同取消。
-                            Some(rect) if rect.width >= 2 && rect.height >= 2 => {
-                                self.finish(event_loop, Outcome::Selected(rect));
+                        // 松手只结束拖拽：选区留着让用户微调，Enter / 双击才提交（§4.4）。
+                        if matches!(self.drag, Some(Drag::Create { .. })) {
+                            let tiny = self
+                                .selection
+                                .is_none_or(|rect| rect.width < 2 || rect.height < 2);
+                            if tiny {
+                                self.finish(event_loop, Outcome::Cancelled);
+                                return;
                             }
-                            _ => self.finish(event_loop, Outcome::Cancelled),
                         }
+                        self.drag = None;
                     }
                     (MouseButton::Right, ElementState::Pressed) => {
                         self.finish(event_loop, Outcome::Cancelled);
@@ -274,13 +324,42 @@ impl ApplicationHandler for Overlay {
                     _ => {}
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                if matches!(&event.logical_key, Key::Named(NamedKey::Escape)) {
-                    self.finish(event_loop, Outcome::Cancelled);
-                } else if matches!(&event.logical_key, Key::Named(NamedKey::Enter))
-                    && let Some(rect) = self.selection_screen()
-                {
-                    self.finish(event_loop, Outcome::Selected(rect));
+            WindowEvent::KeyboardInput { event, .. } => {
+                let pressed = event.state.is_pressed();
+                let shift = self.modifiers.shift_key();
+                let control = self.modifiers.control_key();
+                let step = if shift { 10 } else { 1 };
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) if pressed => {
+                        self.finish(event_loop, Outcome::Cancelled);
+                    }
+                    Key::Named(NamedKey::Enter) if pressed => {
+                        if let Some(rect) = self.selection_screen() {
+                            self.finish(event_loop, Outcome::Selected(rect));
+                        }
+                    }
+                    Key::Named(NamedKey::Space) => {
+                        // 空格按住拖动整块选区（§5.6 / CAP-04）。
+                        if pressed {
+                            if self.selection.is_some() {
+                                self.drag = Some(Drag::Move { grab: self.cursor });
+                            }
+                        } else if matches!(self.drag, Some(Drag::Move { .. })) {
+                            self.drag = None;
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowLeft) if pressed => self.move_selection(-step, 0),
+                    Key::Named(NamedKey::ArrowRight) if pressed => self.move_selection(step, 0),
+                    Key::Named(NamedKey::ArrowUp) if pressed => self.move_selection(0, -step),
+                    Key::Named(NamedKey::ArrowDown) if pressed => self.move_selection(0, step),
+                    Key::Character(text)
+                        if pressed && control && text.eq_ignore_ascii_case("a") =>
+                    {
+                        self.selection =
+                            Some(PhysicalRect::new(0, 0, self.frame.width, self.frame.height));
+                        self.request_redraw();
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -296,6 +375,26 @@ impl Overlay {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    /// 从空处按下，正在拉新选区。
+    Create { anchor: (i32, i32) },
+    /// 在选区里按下（或按住空格），正在整块平移。
+    Move { grab: (i32, i32) },
+}
+
+/// 把矩形夹到帧内，尺寸不变（平移时用）。
+fn clamp_rect(rect: PhysicalRect, size: (NonZeroU32, NonZeroU32)) -> PhysicalRect {
+    let max_x = (size.0.get() as i32 - rect.width as i32).max(0);
+    let max_y = (size.1.get() as i32 - rect.height as i32).max(0);
+    PhysicalRect::new(
+        rect.x.clamp(0, max_x),
+        rect.y.clamp(0, max_y),
+        rect.width,
+        rect.height,
+    )
+}
+
 fn clamp(value: i64, limit: u32) -> i32 {
     value.clamp(0, i64::from(limit.saturating_sub(1))) as i32
 }
@@ -304,14 +403,14 @@ fn rect_from_drag(
     anchor: (i32, i32),
     current: (i32, i32),
     size: (NonZeroU32, NonZeroU32),
-) -> Option<PhysicalRect> {
+) -> PhysicalRect {
     let left = anchor.0.min(current.0).max(0);
     let top = anchor.1.min(current.1).max(0);
     let right = anchor.0.max(current.0).min(size.0.get() as i32 - 1);
     let bottom = anchor.1.max(current.1).min(size.1.get() as i32 - 1);
     let width = (right - left + 1).max(0) as u32;
     let height = (bottom - top + 1).max(0) as u32;
-    Some(PhysicalRect::new(left, top, width, height))
+    PhysicalRect::new(left, top, width, height)
 }
 
 /// `x,y,w,h` 形式；坐标按 `ScreenSpace` 解释，越界部分会被裁到冻结帧内。
@@ -386,6 +485,57 @@ impl Compositor {
         }
 
         self.draw_crosshair(out, cursor);
+        self.draw_magnifier(out, cursor);
+    }
+
+    /// 光标旁画放大镜 + 中心格强调。不画文字（坐标/色值要排版，随 M2 的 egui）。
+    fn draw_magnifier(&self, out: &mut [u32], cursor: (i32, i32)) {
+        let width = self.width;
+        let height = self.height;
+        if cursor.0 < 0 || cursor.1 < 0 || cursor.0 >= width || cursor.1 >= height {
+            return;
+        }
+        let span = (MAG_HALF * 2 + 1) * MAG_SCALE;
+        if width <= span || height <= span {
+            return;
+        }
+
+        let mut left = cursor.0 + MAG_MARGIN;
+        let mut top = cursor.1 + MAG_MARGIN;
+        if left + span > width {
+            left = cursor.0 - MAG_MARGIN - span;
+        }
+        if top + span > height {
+            top = cursor.1 - MAG_MARGIN - span;
+        }
+        left = left.clamp(0, width - span);
+        top = top.clamp(0, height - span);
+
+        let stride = width as usize;
+        for oy in 0..span {
+            for ox in 0..span {
+                let sx = (cursor.0 - MAG_HALF + ox / MAG_SCALE).clamp(0, width - 1);
+                let sy = (cursor.1 - MAG_HALF + oy / MAG_SCALE).clamp(0, height - 1);
+                out[(top + oy) as usize * stride + (left + ox) as usize] =
+                    self.bright[sy as usize * stride + sx as usize];
+            }
+        }
+
+        // 中心那一格用强调色，方便对准像素。
+        let center_x = left + MAG_HALF * MAG_SCALE;
+        let center_y = top + MAG_HALF * MAG_SCALE;
+        for oy in 0..MAG_SCALE {
+            for ox in 0..MAG_SCALE {
+                out[(center_y + oy) as usize * stride + (center_x + ox) as usize] = ACCENT;
+            }
+        }
+
+        for i in 0..span {
+            out[top as usize * stride + (left + i) as usize] = BORDER_COLOR;
+            out[(top + span - 1) as usize * stride + (left + i) as usize] = BORDER_COLOR;
+            out[(top + i) as usize * stride + left as usize] = BORDER_COLOR;
+            out[(top + i) as usize * stride + (left + span - 1) as usize] = BORDER_COLOR;
+        }
     }
 
     fn draw_border(&self, out: &mut [u32], left: usize, top: usize, right: usize, bottom: usize) {
@@ -449,12 +599,12 @@ mod tests {
         let size = (NonZeroU32::new(100).unwrap(), NonZeroU32::new(50).unwrap());
         assert_eq!(
             rect_from_drag((10, 5), (30, 25), size),
-            Some(PhysicalRect::new(10, 5, 21, 21))
+            PhysicalRect::new(10, 5, 21, 21)
         );
         // 反向拖拽同样得到正矩形；越过边界被裁到窗口内。
         assert_eq!(
             rect_from_drag((90, 40), (-10, -10), size),
-            Some(PhysicalRect::new(0, 0, 91, 41))
+            PhysicalRect::new(0, 0, 91, 41)
         );
     }
 
@@ -492,6 +642,37 @@ mod tests {
         assert_eq!(out[0], ACCENT, "选区左上角被强调色标记，盖住原像素");
         assert_eq!(out[1], 0x0000_7200, "绿色压暗到 45%（255→114）");
         assert_eq!(out[2], 0x0000_0072, "蓝色压暗到 45%");
+    }
+
+    #[test]
+    fn magnifier_draws_zoomed_block_and_center_marker() {
+        // 200×200 的纯色帧，光标在 (50,50)：放大镜盒子应在 (66,66) 起、边长 120。
+        let rgba: Vec<u8> = std::iter::repeat_n([10u8, 20, 30, 255], 200 * 200)
+            .flatten()
+            .collect();
+        let frame = FrozenFrame::new(200, 200, 0, 0, Arc::from(rgba.into_boxed_slice()));
+        let compositor = Compositor::new(&frame);
+        let mut out = vec![0u32; 200 * 200];
+        compositor.compose(&mut out, None, (50, 50));
+
+        assert_eq!(out[66 * 200 + 66], BORDER_COLOR, "放大镜左上角是边框");
+        assert_eq!(out[68 * 200 + 68], 0x000A_141E, "内部是按 8× 采样的原色");
+        // 中心格 = 左/上 + 半窗(7) × 8 = +56
+        assert_eq!(out[(66 + 56) * 200 + (66 + 56)], ACCENT, "中心格用强调色");
+    }
+
+    #[test]
+    fn magnifier_flips_near_edges() {
+        let rgba: Vec<u8> = std::iter::repeat_n([1u8, 2, 3, 255], 200 * 200)
+            .flatten()
+            .collect();
+        let frame = FrozenFrame::new(200, 200, 0, 0, Arc::from(rgba.into_boxed_slice()));
+        let compositor = Compositor::new(&frame);
+        let mut out = vec![0u32; 200 * 200];
+        // 右下角光标：盒子应翻到左上方向，且不越界。
+        compositor.compose(&mut out, None, (195, 195));
+        // 盒子起点 = 195 - 16 - 120 = 59
+        assert_eq!(out[59 * 200 + 59], BORDER_COLOR);
     }
 
     #[test]

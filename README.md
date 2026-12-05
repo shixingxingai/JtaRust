@@ -22,11 +22,11 @@
 | 命令行 `--capture` / `--capture-full` / `--probe` | ✅ M1（部分） |
 | S0 spike：WGC 实测 | ✅ 热路径 9.5 ms（1440p） |
 | S0 spike：Intel 核显透明窗 / 中文 IME | ⬜ 本机无法验证（见 `docs/s0-spike.md`） |
-| 覆盖层：压暗 + 选区 + 复制（softbuffer 临时后端） | ✅ M1（部分） |
+| 覆盖层：压暗 + 选区 + 放大镜 + 键盘微调 + 复制（softbuffer 临时后端） | ✅ M1（部分） |
 | 工具链固定（`rust-toolchain.toml`） | ✅ M0 |
 | CI 门禁（fmt / clippy / test / arch / privacy / 覆盖率 / deny） | ✅ M0 |
 | 屏幕捕获：WGC 逐屏 + 拼接、自适应降级 | ⬜ M1（剩余） |
-| 放大镜、尺寸标签、工具栏 | ⬜ M1–M2 |
+| 尺寸标签、像素色值文字、工具栏 | ⬜ M2（要文字排版，随 egui） |
 | 标注引擎 | ⬜ M3 |
 | 贴图窗口 | ⬜ M4 |
 | 热键、托盘、设置 | ⬜ M5 |
@@ -45,7 +45,7 @@ cargo run -p pinframe-app
 命令行模式（不建窗口，跑完即退）：
 
 ```bash
-cargo run -p pinframe-app -- --capture        # 冻结屏幕 + 选区覆盖层（Esc/右键取消，Enter/松手复制）
+cargo run -p pinframe-app -- --capture        # 冻结屏幕 + 选区覆盖层（拖拽选区，Enter/双击复制，Esc/右键取消）
 cargo run -p pinframe-app -- --probe          # 显示器/虚拟桌面信息 + 实测一次抓屏耗时
 cargo run -p pinframe-win --example wgc_spike # S0：WGC 首帧/读回耗时实测
 cargo run -p pinframe-app -- --capture-full   # 截当前显示器并复制到剪贴板
