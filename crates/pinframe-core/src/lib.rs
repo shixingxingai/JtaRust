@@ -1,0 +1,8 @@
+//! 纯逻辑层：几何、图元、撤销栈、导出。
+//!
+//! 约束（见规格书 §15）：本 crate 不得依赖任何平台 crate，
+//! 不得出现 `windows::` / `HWND` / `VK_*` / `objc2`。
+
+pub mod geom;
+
+pub use geom::{PhysicalPoint, PhysicalRect, PhysicalSize};

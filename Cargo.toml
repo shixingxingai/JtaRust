@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pinframe-core",
+    "crates/pinframe-platform",
+    "crates/pinframe-win",
+    "crates/pinframe-ui",
+    "crates/pinframe-app",
+    "crates/pinframe-xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["Pinframe contributors"]
+
+[workspace.dependencies]
+pinframe-core = { path = "crates/pinframe-core" }
+pinframe-platform = { path = "crates/pinframe-platform" }
+pinframe-win = { path = "crates/pinframe-win" }
+pinframe-ui = { path = "crates/pinframe-ui" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+directories = "5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "fmt",
+    "env-filter",
+    "registry",
+    "std",
+] }
+tracing-appender = "0.2"
+winit = "0.30"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
+incremental = false

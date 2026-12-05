@@ -1,0 +1,41 @@
+//! 应用装配层：配置、日志、平台后端与 UI 的接线。
+
+pub mod config;
+pub mod logging;
+pub mod paths;
+
+use anyhow::Result;
+use pinframe_platform::ScreenCapture;
+use tracing::{info, warn};
+
+pub fn run() -> Result<()> {
+    let log_dir = paths::log_dir()?;
+    let _log_guard = logging::init(&log_dir)?;
+
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        arch = std::env::consts::ARCH,
+        "Pinframe 启动"
+    );
+
+    let config_path = paths::config_path()?;
+    let config = config::Config::load_or_create(&config_path)?;
+    info!(
+        path = %config_path.display(),
+        config_version = config.config_version,
+        "配置已加载"
+    );
+
+    let backend = pinframe_win::WinBackend::new();
+    info!(backend = backend.name(), "平台后端就绪");
+
+    if let Err(err) = backend.monitors() {
+        warn!(%err, "显示器信息暂不可用（M1 接入 Win32）");
+    }
+
+    let options = pinframe_ui::UiOptions::new("Pinframe").with_size(960, 640);
+    pinframe_ui::run(options)?;
+
+    info!("Pinframe 退出");
+    Ok(())
+}
