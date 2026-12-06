@@ -16,8 +16,9 @@ use pinframe_platform::{
 };
 use pinframe_ui::hub::{self, OverlayJob, PinJob, SettingsJob, UiCommand};
 use pinframe_ui::overlay::OverlayWindowHost;
-use pinframe_ui::pin::PinWindowHost;
+use pinframe_ui::pin::{PinPlacement, PinWindowHost, Rotation};
 use pinframe_win::{WinAutostart, WinBackend, WinHotkeys, WinSingleInstance, WinTray, WinWindow};
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::config::Config;
@@ -40,6 +41,135 @@ static SINGLETON: OnceLock<WinSingleInstance> = OnceLock::new();
 static TRAY: OnceLock<Arc<WinTray>> = OnceLock::new();
 static CONFIG: OnceLock<RwLock<Config>> = OnceLock::new();
 static REDUCER: OnceLock<Mutex<Reducer>> = OnceLock::new();
+static PIN_STORE: OnceLock<Mutex<PinStore>> = OnceLock::new();
+
+/// 贴图位置持久化（PIN-04 / §9.4）：按图片内容哈希记住上次的几何。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct StoredPlacement {
+    x: i32,
+    y: i32,
+    #[serde(default = "one")]
+    scale: f32,
+    #[serde(default = "one")]
+    opacity: f32,
+    #[serde(default)]
+    rotation: u16,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+impl From<PinPlacement> for StoredPlacement {
+    fn from(value: PinPlacement) -> Self {
+        Self {
+            x: value.x,
+            y: value.y,
+            scale: value.scale,
+            opacity: value.opacity,
+            rotation: value.rotation.degrees(),
+        }
+    }
+}
+
+impl From<StoredPlacement> for PinPlacement {
+    fn from(value: StoredPlacement) -> Self {
+        Self {
+            x: value.x,
+            y: value.y,
+            scale: value.scale.clamp(0.1, 8.0),
+            opacity: value.opacity.clamp(0.1, 1.0),
+            rotation: Rotation::from_degrees(value.rotation),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PinStore {
+    #[serde(default)]
+    placements: HashMap<String, StoredPlacement>,
+}
+
+fn pin_store_path() -> Result<std::path::PathBuf> {
+    Ok(crate::paths::config_dir()?.join("pins.toml"))
+}
+
+fn pin_store() -> &'static Mutex<PinStore> {
+    PIN_STORE.get_or_init(|| {
+        let loaded = pin_store_path()
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| toml::from_str::<PinStore>(&text).ok())
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+fn stored_placement(key: u64) -> Option<PinPlacement> {
+    let store = pin_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store
+        .placements
+        .get(&key.to_string())
+        .copied()
+        .map(PinPlacement::from)
+}
+
+fn save_placement(key: u64, placement: PinPlacement) {
+    let Ok(path) = pin_store_path() else {
+        return;
+    };
+    let snapshot = {
+        let mut store = pin_store()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store
+            .placements
+            .insert(key.to_string(), StoredPlacement::from(placement));
+        // 只保留 128 条，避免文件无限增长；哈希表无序，淘汰的是任意一条旧键。
+        if store.placements.len() > 128
+            && let Some(oldest) = store.placements.keys().next().cloned()
+        {
+            store.placements.remove(&oldest);
+        }
+        PinStore {
+            placements: store.placements.clone(),
+        }
+    };
+    if let Some(parent) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        warn!(%err, "创建贴图状态目录失败");
+        return;
+    }
+    match toml::to_string(&snapshot) {
+        Ok(text) => {
+            if let Err(err) = std::fs::write(&path, text) {
+                warn!(%err, "写入贴图位置失败");
+            }
+        }
+        Err(err) => warn!(%err, "序列化贴图位置失败"),
+    }
+}
+
+/// 图片内容哈希：按 64 字节采样，避免 4K 贴图每次贴图都扫 32 MB。
+fn image_fingerprint(image: &pinframe_platform::RawImage) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |byte: u8| {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(image.width as u8);
+    mix((image.width >> 8) as u8);
+    mix(image.height as u8);
+    mix((image.height >> 8) as u8);
+    for byte in image.rgba.iter().step_by(64) {
+        mix(*byte);
+    }
+    mix(*image.rgba.last().unwrap_or(&0));
+    hash
+}
 
 struct PinEntry {
     window: Arc<WinWindow>,
@@ -186,8 +316,9 @@ impl PinWindowHost for AppPinHost {
         handle: raw_window_handle::RawWindowHandle,
     ) -> std::result::Result<(), String> {
         let window = WinWindow::attach(handle).map_err(|err| err.to_string())?;
-        // PIN-03：贴图不进任务栏 / Alt-Tab。
+        // PIN-03：贴图不进任务栏 / Alt-Tab、点击不抢焦点。
         window.set_skip_taskbar(true);
+        window.set_no_activate(true);
         if let Ok(mut guard) = pin_windows().lock() {
             guard.insert(
                 key,
@@ -223,6 +354,22 @@ impl PinWindowHost for AppPinHost {
         {
             entry.window.set_cloaked(on);
         }
+    }
+
+    fn raise(&self, key: u64) {
+        if let Ok(guard) = pin_windows().lock()
+            && let Some(entry) = guard.get(&key)
+        {
+            entry.window.raise();
+        }
+    }
+
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        pinframe_win::cursor_position().map(|point| (point.x, point.y))
+    }
+
+    fn persist(&self, key: u64, placement: PinPlacement) {
+        save_placement(key, placement);
     }
 
     fn detached(&self, key: u64) {
@@ -507,10 +654,17 @@ fn capture_flow(repeat: bool) -> Result<()> {
     let backend = backend_from_config(&config);
     let frame = capture_once(&backend)?;
     let font = pinframe_win::system_cjk_font();
-    let options = pinframe_ui::overlay::OverlayOptions {
+    let mut options = pinframe_ui::overlay::OverlayOptions {
         font: font.clone(),
         color: parse_color(&config.annotate.default_color),
         width: u32::from(config.annotate.default_width).clamp(1, 20),
+        recent_colors: config
+            .annotate
+            .recent_colors
+            .iter()
+            .map(|value| parse_color(value))
+            .collect(),
+        preselect: None,
         copy_text: {
             let clipboard = backend.clone();
             Some(Arc::new(move |text: &str| {
@@ -523,8 +677,8 @@ fn capture_flow(repeat: bool) -> Result<()> {
         host: Some(Arc::new(AppOverlayHost::default())),
     };
 
-    let outcome = if repeat {
-        let last = LAST_RECT
+    if repeat {
+        options.preselect = LAST_RECT
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .filter(|rect| frame.bounds().contains_rect(*rect))
@@ -532,18 +686,8 @@ fn capture_flow(repeat: bool) -> Result<()> {
                 pinframe_win::cursor_monitor_bounds(&frame.monitors)
                     .and_then(|rect| rect.intersection(frame.bounds()))
             });
-        match last {
-            Some(rect) => {
-                pinframe_ui::overlay::Outcome::Selected(pinframe_ui::overlay::CaptureResult {
-                    rect,
-                    doc: pinframe_core::annotation::AnnotationDoc::new(),
-                })
-            }
-            None => show_overlay(&frame, options)?,
-        }
-    } else {
-        show_overlay(&frame, options)?
-    };
+    }
+    let outcome = show_overlay(&frame, options)?;
 
     let (target, result) = match &outcome {
         pinframe_ui::overlay::Outcome::Cancelled => {
@@ -556,6 +700,7 @@ fn capture_flow(repeat: bool) -> Result<()> {
         pinframe_ui::overlay::Outcome::Save(result) => (CommitTarget::Save, result.clone()),
         pinframe_ui::overlay::Outcome::Pin(result) => (CommitTarget::Pin, result.clone()),
     };
+    remember_style(result.style);
 
     // 覆盖层关闭时选区已经确定：先补一次 PointerUp(valid)，再提交。
     // （应用级状态不跟踪拖拽细节，但 Commit 只允许从 Annotating 发起。）
@@ -691,15 +836,20 @@ fn create_pin(image: pinframe_platform::RawImage) {
         return;
     }
     let cursor = pinframe_win::cursor_position();
+    let fingerprint = image_fingerprint(&image);
+    let placement = stored_placement(fingerprint);
     let item = pinframe_ui::pin::PinImage {
         image: image.clone(),
         position: cursor.map(|point| pinframe_core::geom::PhysicalPoint::new(point.x, point.y)),
+        placement,
+        persist_key: Some(fingerprint),
     };
     let clipboard = pinframe_win::clipboard_writer();
     let options = pinframe_ui::pin::PinOptions {
         font: pinframe_win::system_cjk_font(),
         opacity: config.pin.default_opacity,
         shadow: config.pin.shadow,
+        scale_step: config.pin.scale_step,
         host: Some(Arc::new(AppPinHost)),
         copy: Some(Arc::new(move |image| {
             if let Err(err) = clipboard.write_image(image) {
@@ -736,11 +886,20 @@ fn spawn_settings() {
         save_dir: config.output.save_dir.clone(),
         format: config.output.format.clone(),
         jpg_quality: config.output.jpg_quality,
+        filename_template: config.output.filename_template.clone(),
+        copy_path_after_save: config.output.copy_path_after_save,
         default_color: config.annotate.default_color.clone(),
         default_width: u32::from(config.annotate.default_width),
         default_opacity: config.pin.default_opacity,
         max_megapixels: config.pin.max_total_megapixels,
+        scale_step: config.pin.scale_step,
         start_with_windows: config.general.start_with_windows,
+        single_instance: config.general.single_instance,
+        theme: config.general.theme.clone(),
+        capture_backend: config.capture.backend.clone(),
+        include_cursor: config.capture.include_cursor,
+        history_enabled: config.history.enabled,
+        history_max_items: config.history.max_items,
     };
     let config_path = match crate::paths::config_path() {
         Ok(path) => path,
@@ -760,13 +919,29 @@ fn spawn_settings() {
         updated.hotkeys.capture_full = next.fullscreen_hotkey;
         updated.hotkeys.open_settings = next.settings_hotkey;
         updated.output.save_dir = next.save_dir;
-        updated.output.format = next.format;
-        updated.output.jpg_quality = next.jpg_quality;
+        updated.output.format = if next.format.eq_ignore_ascii_case("jpg") {
+            "jpg".into()
+        } else {
+            "png".into()
+        };
+        updated.output.jpg_quality = next.jpg_quality.clamp(1, 100);
+        updated.output.filename_template = next.filename_template;
+        updated.output.copy_path_after_save = next.copy_path_after_save;
         updated.annotate.default_color = next.default_color;
         updated.annotate.default_width = next.default_width.clamp(1, 20) as u8;
-        updated.pin.default_opacity = next.default_opacity;
-        updated.pin.max_total_megapixels = next.max_megapixels;
+        updated.pin.default_opacity = next.default_opacity.clamp(0.1, 1.0);
+        updated.pin.max_total_megapixels = next.max_megapixels.clamp(1, 128);
+        updated.pin.scale_step = next.scale_step.clamp(0.01, 0.5);
         updated.general.start_with_windows = next.start_with_windows;
+        updated.general.single_instance = next.single_instance;
+        updated.general.theme = next.theme;
+        updated.capture.backend =
+            pinframe_platform::CapturePreference::parse(&next.capture_backend)
+                .map(|value| value.as_str().to_string())
+                .unwrap_or_else(|| "auto".into());
+        updated.capture.include_cursor = next.include_cursor;
+        updated.history.enabled = next.history_enabled;
+        updated.history.max_items = next.history_max_items.clamp(1, 200);
         if let Err(err) = updated.save(&config_path) {
             warn!(%err, "保存设置失败");
             notify("保存设置失败", &err.to_string());
@@ -804,4 +979,31 @@ fn parse_color(value: &str) -> [u8; 3] {
     let channel =
         |range: std::ops::Range<usize>| u8::from_str_radix(&value[range], 16).unwrap_or(0xFF);
     [channel(0..2), channel(2..4), channel(4..6)]
+}
+
+fn hex_color(color: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2])
+}
+
+/// 记住本次标注的样式：默认色/线宽 + 最近使用色（ANN-09 / §9.6）。
+fn remember_style(style: pinframe_core::annotation::ShapeStyle) {
+    let Ok(path) = crate::paths::config_path() else {
+        return;
+    };
+    let mut updated = config();
+    updated.annotate.default_color = hex_color(style.color);
+    updated.annotate.default_width = style.width.clamp(1, 20) as u8;
+    let mut recent: Vec<[u8; 3]> = updated
+        .annotate
+        .recent_colors
+        .iter()
+        .map(|value| parse_color(value))
+        .collect();
+    pinframe_core::annotation::push_recent_color(&mut recent, style.color);
+    updated.annotate.recent_colors = recent.iter().map(|color| hex_color(*color)).collect();
+    if let Err(err) = updated.save(&path) {
+        warn!(%err, "保存标注样式失败");
+        return;
+    }
+    replace_config(updated);
 }

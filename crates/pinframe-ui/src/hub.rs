@@ -13,6 +13,7 @@
 
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use tracing::{info, warn};
@@ -226,7 +227,7 @@ impl ApplicationHandler<UiCommand> for Hub {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.overlay.as_mut().is_some_and(Overlay::tick) {
             self.finish_overlay();
         }
@@ -238,6 +239,14 @@ impl ApplicationHandler<UiCommand> for Hub {
         }
         if self.settings.as_mut().is_some_and(SettingsApp::tick) {
             self.settings = None;
+        }
+        // 穿透热区与位置持久化需要 50 ms 级轮询；其余时间保持 Wait，不空转。
+        if self.pins.as_ref().is_some_and(PinApp::needs_poll) {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(50),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }

@@ -22,6 +22,25 @@ use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 
 use crate::overlay;
 
+/// 阴影/描边的透明外边距（物理像素）。窗口始终比图片大这一圈，
+/// 阴影才不会被 CentralPanel 裁掉（PIN-10）；关闭阴影时这圈保持透明，不改变几何。
+pub const SHADOW_MARGIN: i32 = 6;
+/// 穿透状态下的切回热区（PIN-08）：左上角 24×24。
+pub const HOTSPOT: i32 = 24;
+/// 位置持久化的防抖时间，避免滚轮缩放时每帧写盘。
+const PERSIST_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// 图片在给定缩放/旋转下的显示尺寸（物理像素），不含外边距。
+pub fn display_size(image: &RawImage, scale: f32, rotation: Rotation) -> (u32, u32) {
+    let base_w = (image.width as f32 * scale).round().max(1.0) as u32;
+    let base_h = (image.height as f32 * scale).round().max(1.0) as u32;
+    if rotation.swapped() {
+        (base_h, base_w)
+    } else {
+        (base_w, base_h)
+    }
+}
+
 /// 贴图工具条的复制/保存动作回调。
 pub type ImageSink = Arc<dyn Fn(&RawImage) + Send + Sync>;
 
@@ -39,6 +58,14 @@ pub trait PinWindowHost: Send + Sync {
     fn set_click_through(&self, _key: u64, _on: bool) {}
     fn set_always_on_top(&self, _key: u64, _on: bool) {}
     fn set_cloaked(&self, _key: u64, _on: bool) {}
+    /// 点击贴图时提升到置顶层的最上面（PIN-11）；不抢焦点。
+    fn raise(&self, _key: u64) {}
+    /// 全局光标位置（ScreenSpace），穿透热区轮询用（PIN-08）。
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        None
+    }
+    /// 位置/缩放/透明度/旋转变化后持久化（PIN-04）。
+    fn persist(&self, _key: u64, _placement: PinPlacement) {}
     /// 窗口已销毁：释放预算、从 app 的贴图表里移除。
     fn detached(&self, _key: u64) {}
 }
@@ -49,10 +76,90 @@ pub struct PinOptions {
     /// 0 或 >1 时按 1.0 处理。
     pub opacity: f32,
     pub shadow: bool,
+    /// 每格滚轮的缩放比例（§9.6 `pin.scale_step`，默认 0.1 表示 10%）。
+    pub scale_step: f32,
     pub host: Option<Arc<dyn PinWindowHost>>,
     /// 悬停工具条的复制/保存动作，由 app 提供（UI 不碰剪贴板与文件系统）。
     pub copy: Option<ImageSink>,
     pub save: Option<ImageSink>,
+}
+
+/// 贴图旋转（PIN-07）：只改 UV 与窗口尺寸，不重采样，保证像素不糊。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl Rotation {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg90,
+            Self::Deg90 => Self::Deg180,
+            Self::Deg180 => Self::Deg270,
+            Self::Deg270 => Self::Deg0,
+        }
+    }
+
+    pub const fn degrees(self) -> u16 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 90,
+            Self::Deg180 => 180,
+            Self::Deg270 => 270,
+        }
+    }
+
+    pub const fn from_degrees(value: u16) -> Self {
+        match value % 360 {
+            90 => Self::Deg90,
+            180 => Self::Deg180,
+            270 => Self::Deg270,
+            _ => Self::Deg0,
+        }
+    }
+
+    /// 90/270 时宽高互换。
+    pub const fn swapped(self) -> bool {
+        matches!(self, Self::Deg90 | Self::Deg270)
+    }
+
+    /// egui `Image` 的 UV 矩形：绕中心旋转，不重采样。
+    pub fn uv(self) -> egui::Rect {
+        let (min, max) = match self {
+            Self::Deg0 => ((0.0, 0.0), (1.0, 1.0)),
+            Self::Deg90 => ((0.0, 1.0), (1.0, 0.0)),
+            Self::Deg180 => ((1.0, 1.0), (0.0, 0.0)),
+            Self::Deg270 => ((1.0, 0.0), (0.0, 1.0)),
+        };
+        egui::Rect::from_min_max(pos2(min.0, min.1), pos2(max.0, max.1))
+    }
+}
+
+/// 贴图几何（ScreenSpace 物理像素），用于位置持久化（PIN-04 / §9.4）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PinPlacement {
+    /// 图片区域左上角（不含阴影外边距）。
+    pub x: i32,
+    pub y: i32,
+    pub scale: f32,
+    pub opacity: f32,
+    pub rotation: Rotation,
+}
+
+impl PinPlacement {
+    pub fn new(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            scale: 1.0,
+            opacity: 1.0,
+            rotation: Rotation::Deg0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +167,10 @@ pub struct PinImage {
     pub image: RawImage,
     /// ScreenSpace 物理坐标；空则放在虚拟桌面左上附近。
     pub position: Option<PhysicalPoint>,
+    /// 同一张图上次的位置/缩放/透明度/旋转（PIN-04）。
+    pub placement: Option<PinPlacement>,
+    /// 持久化键（图片内容哈希），由 app 计算。
+    pub persist_key: Option<u64>,
 }
 
 impl From<RawImage> for PinImage {
@@ -67,6 +178,8 @@ impl From<RawImage> for PinImage {
         Self {
             image,
             position: None,
+            placement: None,
+            persist_key: None,
         }
     }
 }
@@ -188,16 +301,26 @@ impl PinApp {
         let images = std::mem::take(&mut self.pending);
         for item in images {
             let pixels = image_pixels(&item.image);
-            let scale = 1.0_f32;
-            let width = (item.image.width as f32 * scale).round() as u32;
-            let height = (item.image.height as f32 * scale).round() as u32;
-            let requested = item
-                .position
-                .unwrap_or(PhysicalPoint::new(desktop.x + 80, desktop.y + 80));
-            let x = requested.x.clamp(desktop.x, desktop.right() - width as i32);
-            let y = requested
-                .y
-                .clamp(desktop.y, desktop.bottom() - height as i32);
+            let placement = item.placement.unwrap_or_else(|| {
+                let fallback = item
+                    .position
+                    .unwrap_or(PhysicalPoint::new(desktop.x + 80, desktop.y + 80));
+                PinPlacement {
+                    x: fallback.x,
+                    y: fallback.y,
+                    scale: 1.0,
+                    opacity: self.options.opacity,
+                    rotation: Rotation::Deg0,
+                }
+            });
+            let scale = placement.scale.clamp(0.1, 8.0);
+            let (image_w, image_h) = display_size(&item.image, scale, placement.rotation);
+            let width = image_w + (SHADOW_MARGIN * 2) as u32;
+            let height = image_h + (SHADOW_MARGIN * 2) as u32;
+            let x = (placement.x - SHADOW_MARGIN)
+                .clamp(desktop.x, (desktop.right() - width as i32).max(desktop.x));
+            let y = (placement.y - SHADOW_MARGIN)
+                .clamp(desktop.y, (desktop.bottom() - height as i32).max(desktop.y));
             let attributes = Window::default_attributes()
                 .with_title("Pinframe")
                 .with_decorations(false)
@@ -220,7 +343,7 @@ impl PinApp {
                 match host.attach(key, pixels, handle.as_raw()) {
                     Ok(()) => {
                         host.set_always_on_top(key, true);
-                        // 贴图默认不进任务栏/Alt-Tab（PIN-03），样式位由平台层写。
+                        // 贴图默认不进任务栏/Alt-Tab、不抢焦点（PIN-03），样式位由平台层写。
                     }
                     Err(err) => tracing::debug!(%err, "贴图窗口句柄绑定失败"),
                 }
@@ -230,7 +353,8 @@ impl PinApp {
                 window.clone(),
                 item.image,
                 PhysicalRect::new(x, y, width, height),
-                scale,
+                placement,
+                item.persist_key,
                 &self.options,
             ) {
                 Ok(pin) => pin,
@@ -267,6 +391,10 @@ impl PinApp {
             }
             WindowEvent::RedrawRequested => {
                 self.pins[index].render();
+                if self.pins[index].close_requested {
+                    self.pins[index].flush_persist(true);
+                    self.remove(window_id);
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.focused = Some(window_id);
@@ -281,6 +409,7 @@ impl PinApp {
                         .set_outer_position(PhysicalPosition::new(moved.x, moved.y));
                     pin.rect = moved;
                     pin.drag = Some(pin.cursor);
+                    pin.mark_dirty();
                 }
                 pin.window.request_redraw();
             }
@@ -298,6 +427,12 @@ impl PinApp {
                 self.focused = Some(window_id);
                 let mut should_remove = false;
                 let pin = &mut self.pins[index];
+                if matches!(state, ElementState::Pressed) {
+                    // 点击提升层级，但不 SetForegroundWindow（不抢焦点，§5.4）。
+                    if let Some(host) = self.options.host.as_ref() {
+                        host.raise(pin.key);
+                    }
+                }
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
                         let now = Instant::now();
@@ -307,6 +442,7 @@ impl PinApp {
                         pin.last_click = Some(now);
                         if double {
                             pin.click_through = !pin.click_through;
+                            pin.hotspot_armed = false;
                             if let Some(host) = self.options.host.as_ref() {
                                 host.set_click_through(pin.key, pin.click_through);
                             }
@@ -322,6 +458,7 @@ impl PinApp {
                     }
                     (MouseButton::Left, ElementState::Released) => {
                         pin.drag = None;
+                        pin.flush_persist(true);
                         if !pin.click_through {
                             pin.window.set_cursor(CursorIcon::Grab);
                         }
@@ -346,11 +483,19 @@ impl PinApp {
                 if pin.modifiers.control_key() {
                     pin.opacity = (pin.opacity + steps * 0.05).clamp(0.1, 1.0);
                     pin.apply_opacity();
+                    pin.mark_dirty();
                 } else if pin.modifiers.alt_key() {
                     pin.shadow = steps > 0.0;
+                    pin.window.request_redraw();
                 } else {
+                    let step =
+                        if self.options.scale_step.is_finite() && self.options.scale_step > 0.0 {
+                            self.options.scale_step.clamp(0.01, 0.5)
+                        } else {
+                            0.1
+                        };
                     let old = pin.scale;
-                    pin.scale = (pin.scale * 1.1_f32.powf(steps)).clamp(0.1, 8.0);
+                    pin.scale = (pin.scale * (1.0 + step).powf(steps)).clamp(0.1, 8.0);
                     if (pin.scale - old).abs() > f32::EPSILON {
                         pin.zoom_at = Some(Instant::now());
                         pin.resize_around_cursor(old);
@@ -379,15 +524,18 @@ impl PinApp {
                     Key::Character(text) => match text.as_str() {
                         "+" | "=" => self.pins[index].scale_by(1.1),
                         "-" | "_" => self.pins[index].scale_by(1.0 / 1.1),
+                        "r" | "R" => self.pins[index].rotate(),
                         "[" => {
                             let pin = &mut self.pins[index];
                             pin.opacity = (pin.opacity - 0.05).clamp(0.1, 1.0);
                             pin.apply_opacity();
+                            pin.mark_dirty();
                         }
                         "]" => {
                             let pin = &mut self.pins[index];
                             pin.opacity = (pin.opacity + 0.05).clamp(0.1, 1.0);
                             pin.apply_opacity();
+                            pin.mark_dirty();
                         }
                         _ => {}
                     },
@@ -402,11 +550,53 @@ impl PinApp {
         self.pins.is_empty()
     }
 
+    pub(crate) fn needs_poll(&self) -> bool {
+        self.pins
+            .iter()
+            .any(|pin| pin.click_through || pin.hotspot_armed || pin.dirty_since.is_some())
+    }
+
     pub(crate) fn tick(&mut self) {
         let wants_redraw = self.pins.iter().any(|pin| pin.egui.has_requested_repaint());
         if wants_redraw {
             for pin in &self.pins {
                 pin.window.request_redraw();
+            }
+        }
+        for pin in &mut self.pins {
+            pin.flush_persist(false);
+        }
+        // 穿透后窗口收不到鼠标，只能轮询全局光标：进入左上 24×24 热区就临时恢复交互（PIN-08）。
+        let cursor = self
+            .options
+            .host
+            .as_ref()
+            .and_then(|host| host.cursor_position());
+        let Some((cx, cy)) = cursor else {
+            return;
+        };
+        for pin in &mut self.pins {
+            if pin.click_through {
+                let hot = cx >= pin.rect.x
+                    && cx < pin.rect.x + HOTSPOT
+                    && cy >= pin.rect.y
+                    && cy < pin.rect.y + HOTSPOT;
+                if hot {
+                    pin.click_through = false;
+                    pin.hotspot_armed = true;
+                    if let Some(host) = pin.host.as_ref() {
+                        host.set_click_through(pin.key, false);
+                    }
+                    pin.window.set_cursor(CursorIcon::Grab);
+                    pin.window.request_redraw();
+                }
+            } else if pin.hotspot_armed && !pin.rect.contains(PhysicalPoint::new(cx, cy)) {
+                pin.hotspot_armed = false;
+                pin.click_through = true;
+                if let Some(host) = pin.host.as_ref() {
+                    host.set_click_through(pin.key, true);
+                }
+                pin.window.set_cursor(CursorIcon::Default);
             }
         }
     }
@@ -448,14 +638,21 @@ struct Pin {
     rect: PhysicalRect,
     scale: f32,
     opacity: f32,
+    rotation: Rotation,
     shadow: bool,
     click_through: bool,
+    /// 穿透时鼠标进入左上热区后临时关闭穿透，离开窗口再恢复（PIN-08）。
+    hotspot_armed: bool,
     hover: bool,
     cursor: (i32, i32),
     drag: Option<(i32, i32)>,
     last_click: Option<Instant>,
     zoom_at: Option<Instant>,
     modifiers: ModifiersState,
+    /// 位置/缩放/透明度/旋转变化后待持久化的时间点（PIN-04）。
+    dirty_since: Option<Instant>,
+    persist_key: Option<u64>,
+    close_requested: bool,
     egui: egui::Context,
     egui_state: egui_winit::State,
     surface: wgpu::Surface<'static>,
@@ -476,7 +673,8 @@ impl Pin {
         window: Arc<Window>,
         image: RawImage,
         rect: PhysicalRect,
-        scale: f32,
+        placement: PinPlacement,
+        persist_key: Option<u64>,
         options: &PinOptions,
     ) -> Result<Self> {
         let (instance, adapter, device, queue) = gpu_for(&window)?;
@@ -548,7 +746,7 @@ impl Pin {
             "pinframe-pin",
             pixels,
             TextureOptions {
-                magnification: if scale > 1.0 {
+                magnification: if placement.scale > 1.0 {
                     egui::TextureFilter::Nearest
                 } else {
                     egui::TextureFilter::Linear
@@ -563,16 +761,21 @@ impl Pin {
             window,
             image,
             rect,
-            scale,
-            opacity: options.opacity,
+            scale: placement.scale.clamp(0.1, 8.0),
+            opacity: placement.opacity.clamp(0.1, 1.0),
+            rotation: placement.rotation,
             shadow: options.shadow,
             click_through: false,
+            hotspot_armed: false,
             hover: false,
             cursor: (0, 0),
             drag: None,
             last_click: None,
             zoom_at: None,
             modifiers: ModifiersState::empty(),
+            dirty_since: None,
+            persist_key,
+            close_requested: false,
             egui,
             egui_state,
             surface,
@@ -592,14 +795,53 @@ impl Pin {
         let _ = self.opacity;
     }
 
-    fn resize_around_cursor(&mut self, old_scale: f32) {
-        let ratio = self.scale / old_scale;
-        let screen_x = self.rect.x + self.cursor.0;
-        let screen_y = self.rect.y + self.cursor.1;
-        let width = (self.image.width as f32 * self.scale).round().max(1.0) as u32;
-        let height = (self.image.height as f32 * self.scale).round().max(1.0) as u32;
-        let x = screen_x - ((screen_x - self.rect.x) as f32 * ratio).round() as i32;
-        let y = screen_y - ((screen_y - self.rect.y) as f32 * ratio).round() as i32;
+    fn image_origin(&self) -> (i32, i32) {
+        (self.rect.x + SHADOW_MARGIN, self.rect.y + SHADOW_MARGIN)
+    }
+
+    fn image_size(&self) -> (u32, u32) {
+        display_size(&self.image, self.scale, self.rotation)
+    }
+
+    fn placement(&self) -> PinPlacement {
+        let (x, y) = self.image_origin();
+        PinPlacement {
+            x,
+            y,
+            scale: self.scale,
+            opacity: self.opacity,
+            rotation: self.rotation,
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty_since = Some(Instant::now());
+    }
+
+    fn flush_persist(&mut self, force: bool) {
+        let Some(key) = self.persist_key else {
+            return;
+        };
+        let due = self
+            .dirty_since
+            .is_some_and(|since| since.elapsed() >= PERSIST_DEBOUNCE);
+        if !force && !due {
+            return;
+        }
+        if self.dirty_since.take().is_some()
+            && let Some(host) = self.host.as_ref()
+        {
+            host.persist(key, self.placement());
+        }
+    }
+
+    /// 按图片区域左上角定位窗口，并把 surface 配到新尺寸。
+    fn place_image(&mut self, image_x: i32, image_y: i32) {
+        let (image_w, image_h) = self.image_size();
+        let width = image_w + (SHADOW_MARGIN * 2) as u32;
+        let height = image_h + (SHADOW_MARGIN * 2) as u32;
+        let x = image_x - SHADOW_MARGIN;
+        let y = image_y - SHADOW_MARGIN;
         self.window.set_outer_position(PhysicalPosition::new(x, y));
         let _ = self
             .window
@@ -608,16 +850,44 @@ impl Pin {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+    }
+
+    fn resize_around_cursor(&mut self, old_scale: f32) {
+        let ratio = self.scale / old_scale;
+        let (old_x, old_y) = self.image_origin();
+        let screen_x = self.rect.x + self.cursor.0;
+        let screen_y = self.rect.y + self.cursor.1;
+        let image_x = screen_x - ((screen_x - old_x) as f32 * ratio).round() as i32;
+        let image_y = screen_y - ((screen_y - old_y) as f32 * ratio).round() as i32;
+        self.place_image(image_x, image_y);
         self.zoom_at = Some(Instant::now());
+        self.mark_dirty();
     }
 
     fn scale_by(&mut self, factor: f32) {
         let old = self.scale;
         self.scale = (self.scale * factor).clamp(0.1, 8.0);
-        self.resize_around_cursor(old);
+        if (self.scale - old).abs() > f32::EPSILON {
+            self.resize_around_cursor(old);
+        }
+    }
+
+    /// 90° 旋转：保持图片中心不动，只换 UV 与窗口尺寸（PIN-07）。
+    fn rotate(&mut self) {
+        let (x, y) = self.image_origin();
+        let (w, h) = self.image_size();
+        let center_x = x + w as i32 / 2;
+        let center_y = y + h as i32 / 2;
+        self.rotation = self.rotation.next();
+        let (new_w, new_h) = self.image_size();
+        self.place_image(center_x - new_w as i32 / 2, center_y - new_h as i32 / 2);
+        self.zoom_at = Some(Instant::now());
+        self.mark_dirty();
     }
 
     fn resize(&mut self, width: u32, height: u32) {
+        self.rect.width = width;
+        self.rect.height = height;
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
@@ -685,13 +955,16 @@ impl Pin {
         let ppp = ctx.pixels_per_point();
         let width = self.rect.width as f32 / ppp;
         let height = self.rect.height as f32 / ppp;
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+        // 窗口永远比图片大一圈外边距，阴影/描边才不会被 CentralPanel 裁掉（PIN-10）。
+        let margin = SHADOW_MARGIN as f32 / ppp;
+        let image = Rect::from_min_max(pos2(margin, margin), pos2(width - margin, height - margin));
         let opacity = self.opacity.clamp(0.1, 1.0);
         let zh = self.font.is_some();
         let mut copy = false;
         let mut save = false;
         let mut close = false;
         let mut toggle_through = false;
+        let mut rotate = false;
         let mut delta_opacity = 0.0_f32;
 
         egui::CentralPanel::default()
@@ -700,19 +973,19 @@ impl Pin {
                 let painter = ui.painter().clone();
                 if self.shadow {
                     painter.rect_filled(
-                        screen.expand(3.0),
+                        image.expand(3.0),
                         4.0,
                         Color32::from_rgba_premultiplied(0, 0, 0, (70.0 * opacity) as u8),
                     );
                 }
                 painter.image(
                     self.texture.id(),
-                    screen,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    image,
+                    self.rotation.uv(),
                     Color32::from_rgba_premultiplied(255, 255, 255, (255.0 * opacity) as u8),
                 );
                 painter.rect_stroke(
-                    screen,
+                    image,
                     0.0,
                     egui::Stroke::new(
                         1.0_f32,
@@ -720,6 +993,18 @@ impl Pin {
                     ),
                     egui::StrokeKind::Inside,
                 );
+                if self.click_through {
+                    // 24×24 切回热区（PIN-08）：穿透时唯一可点的地方。
+                    let hot = Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 24.0));
+                    painter.rect_filled(hot, 4.0, Color32::from_rgba_premultiplied(0, 0, 0, 90));
+                    painter.text(
+                        hot.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "↖",
+                        FontId::proportional(13.0),
+                        Color32::WHITE,
+                    );
+                }
                 if self
                     .zoom_at
                     .is_some_and(|at| at.elapsed().as_millis() < 800)
@@ -756,6 +1041,9 @@ impl Pin {
                                 if ui.button(if zh { "穿透" } else { "Through" }).clicked() {
                                     toggle_through = true;
                                 }
+                                if ui.button(if zh { "旋转" } else { "Rotate" }).clicked() {
+                                    rotate = true;
+                                }
                                 if ui.button("-").clicked() {
                                     delta_opacity -= 0.05;
                                 }
@@ -774,6 +1062,10 @@ impl Pin {
             let next = (self.opacity + delta_opacity).clamp(0.1, 1.0);
             self.opacity = next;
             self.zoom_at = Some(Instant::now());
+            self.mark_dirty();
+        }
+        if rotate {
+            self.rotate();
         }
         if copy && let Some(callback) = self.copy.as_ref() {
             callback(&self.image);
@@ -783,12 +1075,15 @@ impl Pin {
         }
         if toggle_through {
             self.click_through = !self.click_through;
+            self.hotspot_armed = false;
             if let Some(host) = self.host.as_ref() {
                 host.set_click_through(self.key, self.click_through);
             }
         }
         if close {
-            self.window.set_visible(false);
+            // 关闭必须真正销毁窗口并回收预算（PIN-09 / PIN-11），不能只隐藏。
+            self.close_requested = true;
+            self.window.request_redraw();
         }
     }
 }
@@ -865,5 +1160,40 @@ mod tests {
     #[test]
     fn budget_rejects_when_max_windows_is_zero() {
         assert!(!budget_allows(0, 0, &image(16, 16), 0, 64));
+    }
+
+    #[test]
+    fn rotation_cycles_and_swaps_display_size() {
+        let img = image(400, 200);
+        assert_eq!(display_size(&img, 1.0, Rotation::Deg0), (400, 200));
+        assert_eq!(display_size(&img, 1.0, Rotation::Deg90), (200, 400));
+        assert_eq!(display_size(&img, 1.0, Rotation::Deg180), (400, 200));
+        assert_eq!(display_size(&img, 1.0, Rotation::Deg270), (200, 400));
+        assert_eq!(display_size(&img, 2.0, Rotation::Deg90), (400, 800));
+
+        let mut rotation = Rotation::Deg0;
+        for expected in [90, 180, 270, 0] {
+            rotation = rotation.next();
+            assert_eq!(rotation.degrees(), expected);
+        }
+        assert_eq!(Rotation::from_degrees(450), Rotation::Deg90);
+        assert_eq!(Rotation::from_degrees(123), Rotation::Deg0);
+    }
+
+    #[test]
+    fn placement_keeps_image_geometry_outside_the_shadow_margin() {
+        let img = image(100, 50);
+        let placement = PinPlacement {
+            x: 10,
+            y: 20,
+            scale: 1.5,
+            opacity: 0.8,
+            rotation: Rotation::Deg90,
+        };
+        let (w, h) = display_size(&img, placement.scale, placement.rotation);
+        assert_eq!((w, h), (75, 150));
+        // 窗口尺寸 = 图片 + 两侧外边距；图片原点由外边距回推，不能把阴影算进图片。
+        assert_eq!(w + (SHADOW_MARGIN * 2) as u32, 87);
+        assert_eq!(placement.x - SHADOW_MARGIN, 4);
     }
 }

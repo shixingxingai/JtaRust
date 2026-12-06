@@ -300,12 +300,15 @@ fn pin_file(path: &str) -> Result<i32> {
     let item = pinframe_ui::pin::PinImage {
         image,
         position: cursor,
+        placement: None,
+        persist_key: None,
     };
     let clipboard = pinframe_win::clipboard_writer();
     let options = pinframe_ui::pin::PinOptions {
         font: pinframe_win::system_cjk_font(),
         opacity: config.pin.default_opacity,
         shadow: config.pin.shadow,
+        scale_step: config.pin.scale_step,
         host: Some(Arc::new(crate::gui::AppPinHost)),
         copy: Some(Arc::new(move |image| {
             if let Err(err) = clipboard.write_image(image) {
@@ -338,6 +341,13 @@ fn capture_overlay() -> Result<i32> {
         font: font.clone(),
         color: parse_color(&config.annotate.default_color),
         width: u32::from(config.annotate.default_width).clamp(1, 20),
+        recent_colors: config
+            .annotate
+            .recent_colors
+            .iter()
+            .map(|value| parse_color(value))
+            .collect(),
+        preselect: None,
         copy_text: None,
         ime_position: None,
         // CLI 是独立进程，拿不到窗口句柄；IME 定位只在常驻 GUI 里接线。
@@ -545,13 +555,20 @@ pub fn crop_rgba(
 
 fn reset_config() -> Result<i32> {
     let path = crate::paths::config_path()?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => println!("已删除配置：{}", path.display()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            println!("配置不存在，无需重置：{}", path.display());
-        }
-        Err(err) => return Err(err).with_context(|| format!("删除配置失败：{}", path.display())),
+    if !path.exists() {
+        println!("配置不存在，无需重置：{}", path.display());
+        return Ok(0);
     }
+    // §6.6：重置必须**先备份再重建**，不能直接删掉用户的热键与保存目录。
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup = path.with_extension(format!("toml.bak-{stamp}"));
+    std::fs::rename(&path, &backup).with_context(|| format!("备份配置失败：{}", path.display()))?;
+    crate::config::Config::default().save(&path)?;
+    println!(
+        "已备份并重建配置：{}\n备份：{}",
+        path.display(),
+        backup.display()
+    );
     Ok(0)
 }
 

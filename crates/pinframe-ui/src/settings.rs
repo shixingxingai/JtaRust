@@ -24,11 +24,20 @@ pub struct SettingsView {
     pub save_dir: String,
     pub format: String,
     pub jpg_quality: u8,
+    pub filename_template: String,
+    pub copy_path_after_save: bool,
     pub default_color: String,
     pub default_width: u32,
     pub default_opacity: f32,
     pub max_megapixels: u32,
+    pub scale_step: f32,
     pub start_with_windows: bool,
+    pub single_instance: bool,
+    pub theme: String,
+    pub capture_backend: String,
+    pub include_cursor: bool,
+    pub history_enabled: bool,
+    pub history_max_items: u32,
 }
 
 #[derive(Clone)]
@@ -90,7 +99,7 @@ impl SettingsApp {
             } else {
                 "Pinframe Settings"
             })
-            .with_inner_size(winit::dpi::LogicalSize::new(560.0_f32, 480.0_f32));
+            .with_inner_size(winit::dpi::LogicalSize::new(580.0_f32, 640.0_f32));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -173,8 +182,8 @@ impl SettingsApp {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: 560,
-            height: 480,
+            width: 580,
+            height: 640,
             present_mode: wgpu::PresentMode::Fifo,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
@@ -210,133 +219,226 @@ impl SettingsApp {
         let mut save = false;
         let mut cancel = false;
         let mut invalid_hotkey = None;
-        let output = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.heading(if zh {
-                    "Pinframe 设置"
-                } else {
-                    "Pinframe Settings"
-                });
-                ui.separator();
-                ui.collapsing(if zh { "全局热键" } else { "Hotkeys" }, |ui| {
-                    let view = &mut self.options.view;
-                    hotkey_row(ui, zh, "截图", &mut view.capture_hotkey);
-                    hotkey_row(ui, zh, "重复上次区域", &mut view.repeat_hotkey);
-                    hotkey_row(ui, zh, "剪贴板贴图", &mut view.pin_hotkey);
-                    hotkey_row(ui, zh, "隐藏/显示贴图", &mut view.toggle_pins_hotkey);
-                    hotkey_row(ui, zh, "全屏截图", &mut view.fullscreen_hotkey);
-                    hotkey_row(ui, zh, "打开设置", &mut view.settings_hotkey);
-                    ui.label(if zh {
-                        "冲突时请先在其他软件中释放该键，再点保存。"
+        let output =
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.heading(if zh {
+                        "Pinframe 设置"
                     } else {
-                        "If a hotkey conflicts, free it in the other app first."
+                        "Pinframe Settings"
                     });
-                });
-                ui.collapsing(
-                    if zh {
-                        "输出与标注"
-                    } else {
-                        "Output & annotation"
-                    },
-                    |ui| {
+                    ui.separator();
+                    ui.collapsing(if zh { "全局热键" } else { "Hotkeys" }, |ui| {
+                        let view = &mut self.options.view;
+                        hotkey_row(ui, zh, "截图", &mut view.capture_hotkey);
+                        hotkey_row(ui, zh, "重复上次区域", &mut view.repeat_hotkey);
+                        hotkey_row(ui, zh, "剪贴板贴图", &mut view.pin_hotkey);
+                        hotkey_row(ui, zh, "隐藏/显示贴图", &mut view.toggle_pins_hotkey);
+                        hotkey_row(ui, zh, "全屏截图", &mut view.fullscreen_hotkey);
+                        hotkey_row(ui, zh, "打开设置", &mut view.settings_hotkey);
+                        ui.label(if zh {
+                            "冲突时请先在其他软件中释放该键，再点保存。"
+                        } else {
+                            "If a hotkey conflicts, free it in the other app first."
+                        });
+                    });
+                    ui.collapsing(if zh { "截图" } else { "Capture" }, |ui| {
                         let view = &mut self.options.view;
                         ui.horizontal(|ui| {
-                            ui.label(if zh { "保存目录" } else { "Save dir" });
-                            ui.add(
-                                egui::TextEdit::singleline(&mut view.save_dir).desired_width(260.0),
-                            );
+                            ui.label(if zh { "抓屏后端" } else { "Backend" });
+                            egui::ComboBox::from_id_salt("pinframe-backend")
+                                .selected_text(view.capture_backend.to_uppercase())
+                                .show_ui(ui, |ui| {
+                                    for option in ["auto", "wgc", "gdi"] {
+                                        ui.selectable_value(
+                                            &mut view.capture_backend,
+                                            option.to_string(),
+                                            option.to_uppercase(),
+                                        );
+                                    }
+                                });
                         });
-                        ui.horizontal(|ui| {
-                            ui.label(if zh { "格式" } else { "Format" });
-                            ui.add(
-                                egui::TextEdit::singleline(&mut view.format).desired_width(80.0),
-                            );
-                            ui.label("JPG");
-                            ui.add(egui::Slider::new(&mut view.jpg_quality, 1..=100));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(if zh { "默认颜色" } else { "Color" });
-                            ui.add(
-                                egui::TextEdit::singleline(&mut view.default_color)
-                                    .desired_width(100.0),
-                            );
-                            ui.label(if zh { "线宽" } else { "Width" });
-                            ui.add(egui::Slider::new(&mut view.default_width, 1..=20));
-                        });
-                    },
-                );
-                ui.collapsing(
-                    if zh {
-                        "贴图与系统"
-                    } else {
-                        "Pins & system"
-                    },
-                    |ui| {
-                        let view = &mut self.options.view;
-                        ui.add(
-                            egui::Slider::new(&mut view.default_opacity, 0.1..=1.0).text(if zh {
-                                "默认透明度"
-                            } else {
-                                "Opacity"
-                            }),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut view.max_megapixels, 1..=128).text(if zh {
-                                "总像素预算 (MP)"
-                            } else {
-                                "Pixel budget (MP)"
-                            }),
-                        );
                         ui.checkbox(
-                            &mut view.start_with_windows,
+                            &mut view.include_cursor,
                             if zh {
-                                "开机自启"
+                                "捕获鼠标光标"
                             } else {
-                                "Start with Windows"
+                                "Include cursor"
                             },
                         );
-                    },
-                );
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(if zh { "保存" } else { "Save" }).clicked() {
-                        for value in [
-                            &self.options.view.capture_hotkey,
-                            &self.options.view.repeat_hotkey,
-                            &self.options.view.pin_hotkey,
-                            &self.options.view.toggle_pins_hotkey,
-                            &self.options.view.fullscreen_hotkey,
-                            &self.options.view.settings_hotkey,
-                        ] {
-                            if pinframe_platform::KeyCombo::parse(value).is_none() {
-                                invalid_hotkey = Some(value.clone());
+                    });
+                    ui.collapsing(
+                        if zh {
+                            "输出与标注"
+                        } else {
+                            "Output & annotation"
+                        },
+                        |ui| {
+                            let view = &mut self.options.view;
+                            ui.horizontal(|ui| {
+                                ui.label(if zh { "保存目录" } else { "Save dir" });
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut view.save_dir)
+                                        .desired_width(260.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(if zh { "格式" } else { "Format" });
+                                egui::ComboBox::from_id_salt("pinframe-format")
+                                    .selected_text(view.format.to_uppercase())
+                                    .show_ui(ui, |ui| {
+                                        for option in ["png", "jpg"] {
+                                            ui.selectable_value(
+                                                &mut view.format,
+                                                option.to_string(),
+                                                option.to_uppercase(),
+                                            );
+                                        }
+                                    });
+                                ui.label("JPG");
+                                ui.add(egui::Slider::new(&mut view.jpg_quality, 1..=100));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(if zh {
+                                    "文件名模板"
+                                } else {
+                                    "File template"
+                                });
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut view.filename_template)
+                                        .desired_width(260.0),
+                                );
+                            });
+                            ui.checkbox(
+                                &mut view.copy_path_after_save,
+                                if zh {
+                                    "保存后复制文件路径"
+                                } else {
+                                    "Copy path after save"
+                                },
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(if zh { "默认颜色" } else { "Color" });
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut view.default_color)
+                                        .desired_width(100.0),
+                                );
+                                ui.label(if zh { "线宽" } else { "Width" });
+                                ui.add(egui::Slider::new(&mut view.default_width, 1..=20));
+                            });
+                        },
+                    );
+                    ui.collapsing(
+                        if zh {
+                            "贴图与系统"
+                        } else {
+                            "Pins & system"
+                        },
+                        |ui| {
+                            let view = &mut self.options.view;
+                            ui.add(
+                                egui::Slider::new(&mut view.default_opacity, 0.1..=1.0)
+                                    .text(if zh { "默认透明度" } else { "Opacity" }),
+                            );
+                            ui.add(egui::Slider::new(&mut view.max_megapixels, 1..=128).text(
+                                if zh {
+                                    "总像素预算 (MP)"
+                                } else {
+                                    "Pixel budget (MP)"
+                                },
+                            ));
+                            ui.add(
+                                egui::Slider::new(&mut view.scale_step, 0.01..=0.5).text(if zh {
+                                    "滚轮步进"
+                                } else {
+                                    "Wheel step"
+                                }),
+                            );
+                            ui.checkbox(
+                                &mut view.start_with_windows,
+                                if zh {
+                                    "开机自启"
+                                } else {
+                                    "Start with Windows"
+                                },
+                            );
+                            ui.checkbox(
+                                &mut view.single_instance,
+                                if zh { "单实例" } else { "Single instance" },
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(if zh { "主题" } else { "Theme" });
+                                egui::ComboBox::from_id_salt("pinframe-theme")
+                                    .selected_text(view.theme.clone())
+                                    .show_ui(ui, |ui| {
+                                        for option in ["system", "light", "dark"] {
+                                            ui.selectable_value(
+                                                &mut view.theme,
+                                                option.to_string(),
+                                                option,
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.checkbox(
+                                &mut view.history_enabled,
+                                if zh {
+                                    "保留截图历史（v1.1）"
+                                } else {
+                                    "Screenshot history (v1.1)"
+                                },
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut view.history_max_items, 1..=200)
+                                    .text(if zh { "历史条数" } else { "History items" }),
+                            );
+                        },
+                    );
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(if zh { "保存" } else { "Save" }).clicked() {
+                            for value in [
+                                &self.options.view.capture_hotkey,
+                                &self.options.view.repeat_hotkey,
+                                &self.options.view.pin_hotkey,
+                                &self.options.view.toggle_pins_hotkey,
+                                &self.options.view.fullscreen_hotkey,
+                                &self.options.view.settings_hotkey,
+                            ] {
+                                if pinframe_platform::KeyCombo::parse(value).is_none() {
+                                    invalid_hotkey = Some(value.clone());
+                                }
                             }
+                            save = invalid_hotkey.is_none();
                         }
-                        save = invalid_hotkey.is_none();
-                    }
-                    if ui.button(if zh { "取消" } else { "Cancel" }).clicked() {
-                        cancel = true;
+                        if ui.button(if zh { "取消" } else { "Cancel" }).clicked() {
+                            cancel = true;
+                        }
+                    });
+                    if let Some(value) = invalid_hotkey.clone() {
+                        ui.colored_label(
+                            Color32::RED,
+                            format!(
+                                "{}：{}",
+                                if zh { "无效热键" } else { "Invalid hotkey" },
+                                value
+                            ),
+                        );
                     }
                 });
-                if let Some(value) = invalid_hotkey.clone() {
-                    ui.colored_label(
-                        Color32::RED,
-                        format!(
-                            "{}：{}",
-                            if zh { "无效热键" } else { "Invalid hotkey" },
-                            value
-                        ),
-                    );
-                }
             });
-        });
 
         if let Some(state) = self.egui_state.as_mut() {
             state.handle_platform_output(window.as_ref(), output.platform_output);
         }
         let ppp = output.pixels_per_point;
+        let (surface_width, surface_height) = self
+            .config
+            .as_ref()
+            .map(|config| (config.width, config.height))
+            .unwrap_or((580, 640));
         let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [560, 480],
+            size_in_pixels: [surface_width, surface_height],
             pixels_per_point: ppp,
         };
         let (Some(surface), Some(device), Some(queue), Some(renderer)) = (

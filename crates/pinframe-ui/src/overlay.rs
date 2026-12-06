@@ -26,8 +26,8 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowLevel};
 
 use pinframe_core::annotation::{
-    AnnotationDoc, Shape, ShapeKind, ShapeStyle, Tool, apply_pixel_effects, shape_from_drag,
-    text_bounds,
+    AnnotationDoc, PALETTE_12, RECENT_COLORS_MAX, Shape, ShapeId, ShapeKind, ShapeStyle, Tool,
+    apply_pixel_effects, push_recent_color, shape_from_drag, smooth_points, text_bounds,
 };
 use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
 
@@ -55,6 +55,11 @@ pub struct OverlayOptions {
     /// 标注默认样式（§9.6 `[annotate]`）。
     pub color: [u8; 3],
     pub width: u32,
+    /// 最近使用颜色（ANN-09），来自配置 `[annotate] recent_colors`。
+    pub recent_colors: Vec<[u8; 3]>,
+    /// 重复上次区域（CAP-07）：覆盖层打开时直接带出这个选区（`ScreenSpace`），
+    /// 用户仍可微调或重新框选，而不是绕过覆盖层直接复制。
+    pub preselect: Option<PhysicalRect>,
     /// `C` 复制色值：平台能力由 app 注入，UI 不直接碰剪贴板。
     pub copy_text: Option<TextSink>,
     /// IME 候选框定位（R1 的降级方案，§7.3 `WindowExt::set_ime_position`）。
@@ -135,6 +140,8 @@ impl From<CapturedFrame> for FrozenFrame {
 pub struct CaptureResult {
     pub rect: PhysicalRect,
     pub doc: AnnotationDoc,
+    /// 本次使用的样式（颜色/线宽），供 app 写回 `[annotate]` 的最近颜色与默认线宽。
+    pub style: ShapeStyle,
 }
 
 /// 一次覆盖层的结局。
@@ -162,7 +169,7 @@ const LABEL_BG: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 180);
 const LABEL_FONT_SIZE: f32 = 13.0;
 const TOOLBAR_MARGIN: i32 = 8;
 /// 工具栏估算尺寸（逻辑点）。实际尺寸由 egui 布局决定，定位用估算值 + 之后钳制。
-const TOOLBAR_ESTIMATE: (f32, f32) = (520.0, 82.0);
+const TOOLBAR_ESTIMATE: (f32, f32) = (560.0, 112.0);
 /// 放大镜：光标周围 15×15 像素、8× 放大（§9.2 的 8×8 邻域放大 8× 的落地版）。
 const MAG_HALF: i32 = 7;
 const MAG_SCALE: i32 = 8;
@@ -253,6 +260,13 @@ impl Overlay {
             .and_then(|spec| parse_autoselect(&spec, frame.bounds()));
 
         let style = ShapeStyle::new(options.color, options.width.max(1));
+        let mut recent = options.recent_colors.clone();
+        recent.truncate(RECENT_COLORS_MAX);
+        recent.retain(|color| *color != style.color);
+        let preselect = options
+            .preselect
+            .and_then(|rect| rect.intersection(frame.bounds()))
+            .filter(|rect| rect.width >= 2 && rect.height >= 2);
         let mut app = Overlay {
             frame,
             options,
@@ -269,14 +283,18 @@ impl Overlay {
             preview_texture: None,
             preview_version: 0,
             cursor: (0, 0),
-            selection: None,
+            selection: preselect,
             drag: None,
             armed_tool: None,
             doc: AnnotationDoc::new(),
             doc_version: 0,
             style,
+            recent,
             draw: None,
             text_editor: None,
+            selected: None,
+            shape_drag: None,
+            shape_preview: None,
             last_click: None,
             modifiers: winit::keyboard::ModifiersState::empty(),
             outcome: None,
@@ -343,8 +361,15 @@ pub(crate) struct Overlay {
     doc: AnnotationDoc,
     doc_version: u64,
     style: ShapeStyle,
+    /// 最近使用颜色（ANN-09），只影响本次覆盖层，提交时随 `CaptureResult.style` 带回。
+    recent: Vec<[u8; 3]>,
     draw: Option<DrawShape>,
     text_editor: Option<TextEditor>,
+    /// 图元选中（ANN-08）：选中后显示 8 控制点，可拖动/缩放/Delete 删除。
+    selected: Option<ShapeId>,
+    /// 拖动/缩放中的预览，松手才写一次 `Modify`，避免每帧污染撤销栈。
+    shape_drag: Option<ShapeDrag>,
+    shape_preview: Option<Shape>,
     /// 双击判定（时间 + 位置），只在选区内点击时用。
     last_click: Option<(std::time::Instant, (i32, i32))>,
     modifiers: winit::keyboard::ModifiersState,
@@ -429,6 +454,7 @@ impl Overlay {
                         let result = CaptureResult {
                             rect,
                             doc: self.doc.clone(),
+                            style: self.style,
                         };
                         let outcome = if self.autosave {
                             Outcome::Save(result)
@@ -456,6 +482,24 @@ impl Overlay {
                     if (last.x - current.x).abs() + (last.y - current.y).abs() >= 2 {
                         draw.points.push(current);
                     }
+                }
+                if let Some(active) = self.shape_drag.clone() {
+                    let preview = match active {
+                        ShapeDrag::Move { grab, original, .. } => {
+                            let mut moved = original;
+                            moved.translate(self.cursor.0 - grab.0, self.cursor.1 - grab.1);
+                            moved
+                        }
+                        ShapeDrag::Resize {
+                            handle, original, ..
+                        } => {
+                            let target = resized_rect(original.bounds, handle, self.cursor);
+                            let mut scaled = original;
+                            scaled.scale_to(target);
+                            scaled
+                        }
+                    };
+                    self.shape_preview = Some(preview);
                 }
                 match self.drag {
                     Some(Drag::Create { anchor }) => {
@@ -511,6 +555,7 @@ impl Overlay {
                                     self.text_editor = Some(TextEditor {
                                         origin: point,
                                         value: String::new(),
+                                        shape: None,
                                     });
                                     if let Some(host) = self.options.host.as_ref() {
                                         host.set_ime_position(point.0, point.1);
@@ -540,16 +585,78 @@ impl Overlay {
                             });
                             self.last_click = Some((now, point));
                             if double {
+                                // 双击文字图元 = 二次编辑（ANN-03）；双击空白处仍是提交。
+                                if let Some(id) =
+                                    self.doc.hit_test(PhysicalPoint::new(point.0, point.1), 4)
+                                    && self.open_text_editor(Some(id))
+                                {
+                                    return self.outcome.is_some();
+                                }
                                 self.finish_with(self.selection_screen(), Outcome::Selected);
                                 return self.outcome.is_some();
                             }
+                            // 先判 8 控制点，再判图元命中（ANN-08）。
+                            if let Some(id) = self.selected
+                                && let Some(shape) = self
+                                    .doc
+                                    .shapes()
+                                    .iter()
+                                    .find(|shape| shape.id == id)
+                                    .cloned()
+                                && let Some(handle) = handle_at(shape.bounds, point, 7)
+                            {
+                                self.shape_drag = Some(ShapeDrag::Resize {
+                                    id,
+                                    handle,
+                                    original: shape,
+                                });
+                                self.shape_preview = None;
+                                return self.outcome.is_some();
+                            }
+                            if let Some(id) =
+                                self.doc.hit_test(PhysicalPoint::new(point.0, point.1), 4)
+                                && let Some(shape) = self
+                                    .doc
+                                    .shapes()
+                                    .iter()
+                                    .find(|shape| shape.id == id)
+                                    .cloned()
+                            {
+                                self.selected = Some(id);
+                                self.shape_drag = Some(ShapeDrag::Move {
+                                    id,
+                                    grab: point,
+                                    original: shape,
+                                });
+                                self.shape_preview = None;
+                                self.request_redraw();
+                                return self.outcome.is_some();
+                            }
+                            self.selected = None;
                             self.drag = Some(Drag::Move { grab: point });
                         } else {
                             self.selection = None;
+                            self.selected = None;
                             self.drag = Some(Drag::Create { anchor: point });
                         }
                     }
                     (MouseButton::Left, ElementState::Released) => {
+                        if let (Some(active), Some(preview)) =
+                            (self.shape_drag.take(), self.shape_preview.take())
+                        {
+                            let id = match &active {
+                                ShapeDrag::Move { id, .. } | ShapeDrag::Resize { id, .. } => *id,
+                            };
+                            let changed = match &active {
+                                ShapeDrag::Move { original, .. }
+                                | ShapeDrag::Resize { original, .. } => *original != preview,
+                            };
+                            if changed && self.doc.modify(id, preview) {
+                                self.bump_doc_version();
+                            } else {
+                                self.request_redraw();
+                            }
+                        }
                         if self
                             .draw
                             .take()
@@ -596,6 +703,7 @@ impl Overlay {
                             self.request_redraw();
                         }
                         Key::Named(NamedKey::Enter) if pressed => {
+                            // Enter / Ctrl+Enter 都提交（§5.6）。
                             self.commit_text_editor();
                             self.request_redraw();
                         }
@@ -604,11 +712,59 @@ impl Overlay {
                     return self.outcome.is_some();
                 }
 
+                // 选中图元的键盘操作（ANN-08）：Delete 删除，方向键微调，Esc 先取消选中。
+                if let Some(id) = self.selected {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Escape) if pressed => {
+                            self.selected = None;
+                            self.shape_drag = None;
+                            self.shape_preview = None;
+                            self.request_redraw();
+                            return self.outcome.is_some();
+                        }
+                        Key::Named(NamedKey::Delete | NamedKey::Backspace) if pressed => {
+                            self.doc.remove(id);
+                            self.selected = None;
+                            self.bump_doc_version();
+                            return self.outcome.is_some();
+                        }
+                        Key::Named(NamedKey::ArrowLeft)
+                        | Key::Named(NamedKey::ArrowRight)
+                        | Key::Named(NamedKey::ArrowUp)
+                        | Key::Named(NamedKey::ArrowDown)
+                            if pressed && self.armed_tool.is_none() =>
+                        {
+                            let (dx, dy) = match event.logical_key {
+                                Key::Named(NamedKey::ArrowLeft) => (-step, 0),
+                                Key::Named(NamedKey::ArrowRight) => (step, 0),
+                                Key::Named(NamedKey::ArrowUp) => (0, -step),
+                                _ => (0, step),
+                            };
+                            if let Some(shape) = self
+                                .doc
+                                .shapes()
+                                .iter()
+                                .find(|shape| shape.id == id)
+                                .cloned()
+                            {
+                                let mut moved = shape;
+                                moved.translate(dx, dy);
+                                if self.doc.modify(id, moved) {
+                                    self.bump_doc_version();
+                                }
+                            }
+                            return self.outcome.is_some();
+                        }
+                        _ => {}
+                    }
+                }
+
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) if pressed => {
                         if !self.doc.is_empty() {
                             // §4.4：Esc 整批丢弃标注（一次），保留选区回到框选。
                             self.doc.clear();
+                            self.selected = None;
                             self.bump_doc_version();
                             self.armed_tool = None;
                             self.draw = None;
@@ -999,6 +1155,7 @@ impl Overlay {
         self.outcome = Some(wrap(CaptureResult {
             rect,
             doc: self.doc.clone(),
+            style: self.style,
         }));
     }
 
@@ -1054,29 +1211,76 @@ impl Overlay {
         true
     }
 
+    /// 打开文字编辑器；`shape` 非空时载入已有文字做二次编辑。
+    /// 返回 `false` 表示命中的不是文字图元。
+    fn open_text_editor(&mut self, shape: Option<pinframe_core::annotation::ShapeId>) -> bool {
+        let (origin, value) = if let Some(id) = shape {
+            let Some(existing) = self.doc.shapes().iter().find(|item| item.id == id) else {
+                return false;
+            };
+            match &existing.kind {
+                ShapeKind::Text { content, .. } => {
+                    ((existing.bounds.x, existing.bounds.y), content.clone())
+                }
+                _ => return false,
+            }
+        } else {
+            (self.cursor, String::new())
+        };
+        self.text_editor = Some(TextEditor {
+            origin,
+            value,
+            shape,
+        });
+        if let Some(host) = self.options.host.as_ref() {
+            host.set_ime_position(origin.0, origin.1);
+        }
+        self.request_redraw();
+        true
+    }
+
     fn commit_text_editor(&mut self) {
         let Some(editor) = self.text_editor.take() else {
             return;
         };
         let font = self.options.font.as_deref();
         let size = text_bounds(font, &editor.value, 18.0);
-        let shape = Shape {
-            id: pinframe_core::annotation::ShapeId(0),
-            kind: ShapeKind::Text {
-                content: editor.value,
-                font_size: 18.0,
-            },
-            style: self.style,
-            bounds: PhysicalRect::new(
-                editor.origin.0,
-                editor.origin.1,
-                size.0.max(1),
-                size.1.max(1),
-            ),
-        };
-        if !shape.bounds.is_empty() {
-            self.doc.add(shape);
-            self.bump_doc_version();
+        let bounds = PhysicalRect::new(
+            editor.origin.0,
+            editor.origin.1,
+            size.0.max(1),
+            size.1.max(1),
+        );
+        match editor.shape {
+            Some(id) => {
+                let Some(existing) = self.doc.shapes().iter().find(|item| item.id == id) else {
+                    return;
+                };
+                let mut updated = existing.clone();
+                updated.kind = ShapeKind::Text {
+                    content: editor.value,
+                    font_size: 18.0,
+                };
+                updated.bounds = bounds;
+                if self.doc.modify(id, updated) {
+                    self.bump_doc_version();
+                }
+            }
+            None => {
+                let shape = Shape {
+                    id: pinframe_core::annotation::ShapeId(0),
+                    kind: ShapeKind::Text {
+                        content: editor.value,
+                        font_size: 18.0,
+                    },
+                    style: self.style,
+                    bounds,
+                };
+                if !shape.bounds.is_empty() {
+                    self.doc.add(shape);
+                    self.bump_doc_version();
+                }
+            }
         }
     }
 
@@ -1266,7 +1470,17 @@ impl Overlay {
                 }
 
                 for shape in self.doc.shapes() {
+                    if self
+                        .shape_preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.id == shape.id)
+                    {
+                        continue;
+                    }
                     paint_shape(&painter, shape, ppp);
+                }
+                if let Some(preview) = self.shape_preview.as_ref() {
+                    paint_shape(&painter, preview, ppp);
                 }
                 if let Some(draw) = self.draw.as_ref() {
                     let end = PhysicalPoint::new(self.cursor.0, self.cursor.1);
@@ -1293,6 +1507,14 @@ impl Overlay {
                         };
                         paint_shape(&painter, &preview, ppp);
                     }
+                }
+
+                let selected_shape = self.shape_preview.as_ref().or_else(|| {
+                    self.selected
+                        .and_then(|id| self.doc.shapes().iter().find(|shape| shape.id == id))
+                });
+                if let Some(shape) = selected_shape {
+                    paint_handles(&painter, shape.bounds, ppp);
                 }
 
                 self.paint_crosshair(&painter, ppp);
@@ -1462,9 +1684,11 @@ impl Overlay {
         let doc = self.doc.clone();
         let armed = self.armed_tool;
         let style = self.style;
+        let recent = self.recent.clone();
         let mut action: Option<Outcome> = None;
         let mut next_tool: Option<Option<Tool>> = None;
         let mut next_style: Option<ShapeStyle> = None;
+        let mut next_recent: Option<[u8; 3]> = None;
         let mut width = style.width;
 
         egui::Area::new(egui::Id::new("pinframe-toolbar"))
@@ -1503,14 +1727,7 @@ impl Overlay {
                             }
                         });
                         ui.horizontal(|ui| {
-                            for color in [
-                                [0xFF, 0x3B, 0x30],
-                                [0x00, 0x7A, 0xFF],
-                                [0x34, 0xC7, 0x59],
-                                [0xFF, 0xCC, 0x00],
-                                [0x00, 0x00, 0x00],
-                                [0xFF, 0xFF, 0xFF],
-                            ] {
+                            for color in PALETTE_12 {
                                 let fill = Color32::from_rgb(color[0], color[1], color[2]);
                                 let (rect, response) =
                                     ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::click());
@@ -1527,7 +1744,35 @@ impl Overlay {
                                     let mut updated = style;
                                     updated.color = color;
                                     next_style = Some(updated);
+                                    next_recent = Some(color);
                                 }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if !recent.is_empty() {
+                                ui.label(if zh { "最近" } else { "Recent" });
+                                for color in recent.iter().copied() {
+                                    let fill = Color32::from_rgb(color[0], color[1], color[2]);
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        vec2(14.0, 14.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(rect, 3.0, fill);
+                                    if style.color == color {
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            3.0,
+                                            egui::Stroke::new(2.0_f32, Color32::WHITE),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    if response.clicked() {
+                                        let mut updated = style;
+                                        updated.color = color;
+                                        next_style = Some(updated);
+                                    }
+                                }
+                                ui.separator();
                             }
                             ui.add(egui::Slider::new(&mut width, 1..=20).text(if zh {
                                 "线宽"
@@ -1539,6 +1784,7 @@ impl Overlay {
                             let result = CaptureResult {
                                 rect: screen_rect,
                                 doc: doc.clone(),
+                                style,
                             };
                             if ui
                                 .button(if zh { "复制" } else { "Copy" })
@@ -1588,8 +1834,13 @@ impl Overlay {
                     });
             });
 
+        if let Some(color) = next_recent {
+            push_recent_color(&mut self.recent, color);
+        }
         if let Some(tool) = next_tool {
             self.armed_tool = tool;
+            self.selected = None;
+            self.shape_preview = None;
         }
         if width != style.width {
             next_style = Some(ShapeStyle { width, ..style });
@@ -1629,24 +1880,9 @@ impl Overlay {
         if commit || editor.value.trim().is_empty() {
             self.text_editor = None;
             if commit {
-                let font = self.options.font.as_deref();
-                let size = text_bounds(font, &editor.value, 18.0);
-                let shape = Shape {
-                    id: pinframe_core::annotation::ShapeId(0),
-                    kind: ShapeKind::Text {
-                        content: editor.value,
-                        font_size: 18.0,
-                    },
-                    style: self.style,
-                    bounds: PhysicalRect::new(
-                        editor.origin.0,
-                        editor.origin.1,
-                        size.0.max(1),
-                        size.1.max(1),
-                    ),
-                };
-                self.doc.add(shape);
-                self.bump_doc_version();
+                // 复用同一套提交逻辑：新建走 add，二次编辑走 modify（ANN-03）。
+                self.text_editor = Some(editor);
+                self.commit_text_editor();
             }
         } else {
             self.text_editor = Some(editor);
@@ -1680,6 +1916,35 @@ fn shape_color(shape: &Shape) -> Color32 {
 
 /// egui 预览绘制。矢量参数与 `pinframe_core::annotation::render_annotations` 共用，
 /// 像素级效果走同源纹理（R15）。
+fn paint_handles(painter: &egui::Painter, rect: PhysicalRect, ppp: f32) {
+    let stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0x7A, 0xFF));
+    painter.rect_stroke(
+        Rect::from_min_max(
+            pos2(rect.x as f32 / ppp, rect.y as f32 / ppp),
+            pos2(
+                (rect.x + rect.width as i32) as f32 / ppp,
+                (rect.y + rect.height as i32) as f32 / ppp,
+            ),
+        ),
+        0.0,
+        stroke,
+        egui::StrokeKind::Outside,
+    );
+    for handle in Handle::ALL {
+        let (x, y) = handle.position(rect);
+        let center = pos2((x as f32 + 0.5) / ppp, (y as f32 + 0.5) / ppp);
+        let size = 3.0_f32 / ppp;
+        let square = Rect::from_center_size(center, vec2(size * 2.0, size * 2.0));
+        painter.rect_filled(square, 1.0, Color32::WHITE);
+        painter.rect_stroke(
+            square,
+            1.0,
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0x7A, 0xFF)),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
 fn paint_shape(painter: &egui::Painter, shape: &Shape, ppp: f32) {
     let to_pt = |v: f32| v / ppp;
     let b = shape.bounds;
@@ -1687,9 +1952,20 @@ fn paint_shape(painter: &egui::Painter, shape: &Shape, ppp: f32) {
     let top = to_pt(b.y as f32);
     let right = to_pt((b.x + b.width as i32) as f32);
     let bottom = to_pt((b.y + b.height as i32) as f32);
+    let stroke_color = if matches!(shape.kind, ShapeKind::Highlighter(_)) {
+        // 预览没有 Multiply 混合，用半透明近似；导出仍走正片叠底（R15）。
+        Color32::from_rgba_unmultiplied(
+            shape.style.color[0],
+            shape.style.color[1],
+            shape.style.color[2],
+            115,
+        )
+    } else {
+        shape_color(shape)
+    };
     let stroke = egui::Stroke::new(
         (shape.style.width.max(1) as f32 / ppp).max(0.5),
-        shape_color(shape),
+        stroke_color,
     );
     let rect = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
     match &shape.kind {
@@ -1703,15 +1979,11 @@ fn paint_shape(painter: &egui::Painter, shape: &Shape, ppp: f32) {
                 stroke,
             ));
         }
-        ShapeKind::Line | ShapeKind::Arrow => {
-            let pad = (shape.style.width / 2).max(1) as f32;
-            let a = pos2(to_pt(b.x as f32 + pad), to_pt(b.y as f32 + pad));
-            let c = pos2(
-                to_pt((b.x + b.width as i32) as f32 - pad),
-                to_pt((b.y + b.height as i32) as f32 - pad),
-            );
+        ShapeKind::Line { start, end } | ShapeKind::Arrow { start, end } => {
+            let a = pos2(to_pt(start.x as f32), to_pt(start.y as f32));
+            let c = pos2(to_pt(end.x as f32), to_pt(end.y as f32));
             painter.line_segment([a, c], stroke);
-            if matches!(shape.kind, ShapeKind::Arrow) {
+            if matches!(shape.kind, ShapeKind::Arrow { .. }) {
                 let dx = c.x - a.x;
                 let dy = c.y - a.y;
                 let len = dx.hypot(dy);
@@ -1727,7 +1999,8 @@ fn paint_shape(painter: &egui::Painter, shape: &Shape, ppp: f32) {
             }
         }
         ShapeKind::Pen(points) | ShapeKind::Highlighter(points) => {
-            let polyline: Vec<egui::Pos2> = points
+            let smoothed = smooth_points(points);
+            let polyline: Vec<egui::Pos2> = smoothed
                 .iter()
                 .map(|p| pos2(to_pt(p.x as f32), to_pt(p.y as f32)))
                 .collect();
@@ -1794,6 +2067,94 @@ enum Drag {
     Move { grab: (i32, i32) },
 }
 
+/// 8 个缩放控制点（ANN-08）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handle {
+    NW,
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+}
+
+impl Handle {
+    const ALL: [Self; 8] = [
+        Self::NW,
+        Self::N,
+        Self::NE,
+        Self::E,
+        Self::SE,
+        Self::S,
+        Self::SW,
+        Self::W,
+    ];
+
+    fn position(self, rect: PhysicalRect) -> (i32, i32) {
+        let mid_x = rect.x + rect.width as i32 / 2;
+        let mid_y = rect.y + rect.height as i32 / 2;
+        let right = rect.x + rect.width as i32;
+        let bottom = rect.y + rect.height as i32;
+        match self {
+            Self::NW => (rect.x, rect.y),
+            Self::N => (mid_x, rect.y),
+            Self::NE => (right, rect.y),
+            Self::E => (right, mid_y),
+            Self::SE => (right, bottom),
+            Self::S => (mid_x, bottom),
+            Self::SW => (rect.x, bottom),
+            Self::W => (rect.x, mid_y),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ShapeDrag {
+    Move {
+        id: ShapeId,
+        grab: (i32, i32),
+        original: Shape,
+    },
+    Resize {
+        id: ShapeId,
+        handle: Handle,
+        original: Shape,
+    },
+}
+
+fn handle_at(rect: PhysicalRect, point: (i32, i32), radius: i32) -> Option<Handle> {
+    Handle::ALL.into_iter().find(|handle| {
+        let (x, y) = handle.position(rect);
+        (x - point.0).abs() <= radius && (y - point.1).abs() <= radius
+    })
+}
+
+/// 按控制点把包围盒改成「对角/对边跟随光标」的新矩形，最小 4px。
+fn resized_rect(rect: PhysicalRect, handle: Handle, point: (i32, i32)) -> PhysicalRect {
+    let mut left = rect.x;
+    let mut top = rect.y;
+    let mut right = rect.x + rect.width as i32;
+    let mut bottom = rect.y + rect.height as i32;
+    match handle {
+        Handle::NW | Handle::N | Handle::NE => top = point.1.min(bottom - 4),
+        Handle::SW | Handle::S | Handle::SE => bottom = point.1.max(top + 4),
+        _ => {}
+    }
+    match handle {
+        Handle::NW | Handle::W | Handle::SW => left = point.0.min(right - 4),
+        Handle::NE | Handle::E | Handle::SE => right = point.0.max(left + 4),
+        _ => {}
+    }
+    PhysicalRect::new(
+        left,
+        top,
+        (right - left).max(4) as u32,
+        (bottom - top).max(4) as u32,
+    )
+}
+
 #[derive(Debug, Clone)]
 struct DrawShape {
     tool: Tool,
@@ -1805,6 +2166,8 @@ struct DrawShape {
 struct TextEditor {
     origin: (i32, i32),
     value: String,
+    /// 二次编辑时指向已有文字图元（ANN-03）；`None` 表示新建。
+    shape: Option<pinframe_core::annotation::ShapeId>,
 }
 
 /// 把矩形夹到帧内，尺寸不变（平移时用）。
@@ -2097,5 +2460,49 @@ mod tests {
         let frozen = FrozenFrame::from(frame);
         assert_eq!(frozen.monitors.len(), 2);
         assert_eq!(frozen.monitors[1], PhysicalRect::new(-1920, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn shape_handles_hit_and_resize_from_any_corner() {
+        let rect = PhysicalRect::new(100, 100, 200, 100);
+        assert_eq!(handle_at(rect, (100, 100), 7), Some(Handle::NW));
+        assert_eq!(handle_at(rect, (300, 200), 7), Some(Handle::SE));
+        assert_eq!(handle_at(rect, (200, 100), 7), Some(Handle::N));
+        assert_eq!(handle_at(rect, (200, 150), 7), None, "中心不是控制点");
+
+        assert_eq!(
+            resized_rect(rect, Handle::SE, (350, 260)),
+            PhysicalRect::new(100, 100, 250, 160)
+        );
+        assert_eq!(
+            resized_rect(rect, Handle::NW, (40, 30)),
+            PhysicalRect::new(40, 30, 260, 170)
+        );
+        // 拖过头仍保留最小 4px，不产生 0 宽高。
+        assert_eq!(
+            resized_rect(rect, Handle::E, (0, 150)),
+            PhysicalRect::new(100, 100, 4, 100)
+        );
+    }
+
+    #[test]
+    fn moved_shape_keeps_children_geometry_inside_bounds() {
+        let mut shape = Shape {
+            id: ShapeId(7),
+            kind: ShapeKind::Arrow {
+                start: PhysicalPoint::new(10, 10),
+                end: PhysicalPoint::new(50, 40),
+            },
+            style: ShapeStyle::new([0, 0, 0], 3),
+            bounds: PhysicalRect::new(10, 10, 40, 30),
+        };
+        shape.translate(-20, 5);
+        assert_eq!(shape.bounds, PhysicalRect::new(-10, 15, 40, 30));
+        if let ShapeKind::Arrow { start, end } = shape.kind {
+            assert_eq!(start, PhysicalPoint::new(-10, 15));
+            assert_eq!(end, PhysicalPoint::new(30, 45));
+        } else {
+            panic!("类型被改坏");
+        }
     }
 }

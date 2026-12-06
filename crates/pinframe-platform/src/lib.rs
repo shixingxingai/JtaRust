@@ -357,6 +357,10 @@ pub trait WindowExt: Send + Sync {
     fn set_click_through(&self, on: bool);
     fn set_always_on_top(&self, on: bool);
     fn set_skip_taskbar(&self, on: bool);
+    /// 点击不抢焦点（PIN-03）：`WS_EX_NOACTIVATE`。
+    fn set_no_activate(&self, on: bool);
+    /// 提升到置顶层最上面，但不激活（PIN-11）。
+    fn raise(&self);
     /// 用户在托盘里隐藏/显示贴图（真的从屏幕消失）。
     fn set_cloaked(&self, on: bool);
     /// 只对抓屏隐藏：窗口仍显示在屏幕上，但不进 WGC/GDI 的冻结帧（§5.1）。

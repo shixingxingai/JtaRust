@@ -138,14 +138,57 @@ impl ShapeStyle {
 pub enum ShapeKind {
     Rect,
     Ellipse,
-    Line,
-    Arrow,
+    /// 直线保留真实起止点（ANN-01）：只存包围盒会把「右下→左上」画成「左上→右下」。
+    Line {
+        start: PhysicalPoint,
+        end: PhysicalPoint,
+    },
+    /// 箭头同直线；头部画在 `end` 一侧。
+    Arrow {
+        start: PhysicalPoint,
+        end: PhysicalPoint,
+    },
     Pen(Vec<PhysicalPoint>),
     Highlighter(Vec<PhysicalPoint>),
-    Text { content: String, font_size: f32 },
-    Step { index: u32 },
-    Mosaic { block: u32 },
-    Blur { radius: f32 },
+    Text {
+        content: String,
+        font_size: f32,
+    },
+    Step {
+        index: u32,
+    },
+    Mosaic {
+        block: u32,
+    },
+    Blur {
+        radius: f32,
+    },
+}
+
+/// 12 色标注面板（ANN-09）。顺序即工具栏显示顺序：暖色 → 冷色 → 中性。
+pub const PALETTE_12: [[u8; 3]; 12] = [
+    [0xFF, 0x3B, 0x30], // 红
+    [0xFF, 0x95, 0x00], // 橙
+    [0xFF, 0xCC, 0x00], // 黄
+    [0x34, 0xC7, 0x59], // 绿
+    [0x00, 0xC7, 0xBE], // 青
+    [0x00, 0x7A, 0xFF], // 蓝
+    [0x58, 0x56, 0xD6], // 靛
+    [0xAF, 0x52, 0xDE], // 紫
+    [0xFF, 0x2D, 0x55], // 粉
+    [0x8E, 0x8E, 0x93], // 灰
+    [0x00, 0x00, 0x00], // 黑
+    [0xFF, 0xFF, 0xFF], // 白
+];
+
+/// 最近使用颜色的上限（工具栏只留一行）。
+pub const RECENT_COLORS_MAX: usize = 6;
+
+/// 把一个颜色插到最近使用列表最前面，去重并截断。
+pub fn push_recent_color(recent: &mut Vec<[u8; 3]>, color: [u8; 3]) {
+    recent.retain(|item| *item != color);
+    recent.insert(0, color);
+    recent.truncate(RECENT_COLORS_MAX);
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +198,60 @@ pub struct Shape {
     pub style: ShapeStyle,
     /// FrameSpace 包围盒。
     pub bounds: PhysicalRect,
+}
+
+impl Shape {
+    /// 整体平移（ANN-08 拖动）：包围盒与折线/直线端点一起动。
+    pub fn translate(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.bounds = self.bounds.offset(dx, dy);
+        match &mut self.kind {
+            ShapeKind::Line { start, end } | ShapeKind::Arrow { start, end } => {
+                *start = start.offset(dx, dy);
+                *end = end.offset(dx, dy);
+            }
+            ShapeKind::Pen(points) | ShapeKind::Highlighter(points) => {
+                for point in points {
+                    *point = point.offset(dx, dy);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 按 8 控制点缩放（ANN-08）。几何按比例变换，文字字号随高度比例缩放。
+    pub fn scale_to(&mut self, target: PhysicalRect) {
+        let old = self.bounds;
+        if old.width == 0 || old.height == 0 || target.width == 0 || target.height == 0 {
+            return;
+        }
+        let sx = target.width as f32 / old.width as f32;
+        let sy = target.height as f32 / old.height as f32;
+        let map = |point: PhysicalPoint| {
+            PhysicalPoint::new(
+                target.x + ((point.x - old.x) as f32 * sx).round() as i32,
+                target.y + ((point.y - old.y) as f32 * sy).round() as i32,
+            )
+        };
+        match &mut self.kind {
+            ShapeKind::Line { start, end } | ShapeKind::Arrow { start, end } => {
+                *start = map(*start);
+                *end = map(*end);
+            }
+            ShapeKind::Pen(points) | ShapeKind::Highlighter(points) => {
+                for point in points {
+                    *point = map(*point);
+                }
+            }
+            ShapeKind::Text { font_size, .. } => {
+                *font_size = (*font_size * sy).clamp(8.0, 96.0);
+            }
+            _ => {}
+        }
+        self.bounds = target;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -330,13 +427,13 @@ pub fn shape_from_drag(
             if bounds.is_empty() {
                 return None;
             }
-            ShapeKind::Line
+            ShapeKind::Line { start, end }
         }
         Tool::Arrow => {
             if bounds.is_empty() {
                 return None;
             }
-            ShapeKind::Arrow
+            ShapeKind::Arrow { start, end }
         }
         Tool::Pen | Tool::Highlighter => {
             let points = vec![start, end];
@@ -406,6 +503,55 @@ fn bounds_from_points(a: PhysicalPoint, b: PhysicalPoint, width: u32) -> Physica
     )
 }
 
+/// 每个原始采样点之间的 Catmull-Rom 细分数（ANN-02）。
+pub const SMOOTH_SAMPLES: usize = 8;
+
+/// 画笔/荧光笔的 Catmull-Rom 平滑。导出与预览共用这一份，避免两条路径形状不一致。
+///
+/// 首尾各复制一个端点作为虚拟控制点，曲线严格经过所有采样点；
+/// 采样点少于 3 个时原样返回（两点画不出曲率）。
+pub fn smooth_points(points: &[PhysicalPoint]) -> Vec<PhysicalPoint> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let mut out = Vec::with_capacity(points.len() * SMOOTH_SAMPLES);
+    out.push(points[0]);
+    for index in 0..points.len() - 1 {
+        let p0 = points[index.saturating_sub(1)];
+        let p1 = points[index];
+        let p2 = points[index + 1];
+        let p3 = points[(index + 2).min(points.len() - 1)];
+        for step in 1..SMOOTH_SAMPLES {
+            let t = step as f32 / SMOOTH_SAMPLES as f32;
+            out.push(catmull_rom(p0, p1, p2, p3, t));
+        }
+        out.push(p2);
+    }
+    out
+}
+
+fn catmull_rom(
+    p0: PhysicalPoint,
+    p1: PhysicalPoint,
+    p2: PhysicalPoint,
+    p3: PhysicalPoint,
+    t: f32,
+) -> PhysicalPoint {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let axis = |a: i32, b: i32, c: i32, d: i32| {
+        let (a, b, c, d) = (a as f32, b as f32, c as f32, d as f32);
+        0.5 * ((2.0 * b)
+            + (-a + c) * t
+            + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+            + (-a + 3.0 * b - 3.0 * c + d) * t3)
+    };
+    PhysicalPoint::new(
+        axis(p0.x, p1.x, p2.x, p3.x).round() as i32,
+        axis(p0.y, p1.y, p2.y, p3.y).round() as i32,
+    )
+}
+
 /// 块大小夹紧到 4–32（ANN-05），向上取偶数便于对齐。
 pub fn mosaic_block(requested: u32) -> u32 {
     requested.clamp(4, 32).max(4)
@@ -457,27 +603,34 @@ fn shape_hits(shape: &Shape, p: PhysicalPoint, tolerance: i32) -> bool {
         return false;
     }
     match &shape.kind {
-        ShapeKind::Line | ShapeKind::Arrow => {
+        ShapeKind::Line { .. } | ShapeKind::Arrow { .. } => {
             let (a, b) = line_endpoints(shape);
             distance_to_segment(p, a, b) <= tolerance.max(2) as f32 + shape.style.width as f32 / 2.0
         }
         ShapeKind::Pen(points) | ShapeKind::Highlighter(points) => {
-            points
+            let smoothed = smooth_points(points);
+            smoothed
                 .windows(2)
                 .any(|pair| distance_to_segment(p, pair[0], pair[1]) <= tolerance.max(2) as f32)
-                || points.iter().any(|point| manhattan(*point, p) <= tolerance)
+                || smoothed
+                    .iter()
+                    .any(|point| manhattan(*point, p) <= tolerance)
         }
         _ => true,
     }
 }
 
 fn line_endpoints(shape: &Shape) -> (PhysicalPoint, PhysicalPoint) {
-    let x = shape.bounds.x;
-    let y = shape.bounds.y;
-    let w = shape.bounds.width as i32;
-    let h = shape.bounds.height as i32;
-    // 拖拽方向不存的话无法还原起点；这里按矩形对角线近似，命中容差足够宽。
-    (PhysicalPoint::new(x, y), PhysicalPoint::new(x + w, y + h))
+    match &shape.kind {
+        ShapeKind::Line { start, end } | ShapeKind::Arrow { start, end } => (*start, *end),
+        _ => {
+            let b = shape.bounds;
+            (
+                PhysicalPoint::new(b.x, b.y),
+                PhysicalPoint::new(b.right(), b.bottom()),
+            )
+        }
+    }
 }
 
 fn expands(rect: PhysicalRect, amount: i32) -> PhysicalRect {
@@ -752,21 +905,30 @@ pub fn render_annotations(
                     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
                 }
             }
-            ShapeKind::Line | ShapeKind::Arrow => {
-                let line = line_from_bounds(shape, bounds);
+            ShapeKind::Line { .. } | ShapeKind::Arrow { .. } => {
+                let (start, end) = line_endpoints(shape);
+                let from = tiny_skia::Point::from_xy(
+                    start.x as f32 - clip_origin.x as f32,
+                    start.y as f32 - clip_origin.y as f32,
+                );
+                let to = tiny_skia::Point::from_xy(
+                    end.x as f32 - clip_origin.x as f32,
+                    end.y as f32 - clip_origin.y as f32,
+                );
                 let mut path = PathBuilder::new();
-                path.move_to(line.0.x, line.0.y);
-                path.line_to(line.1.x, line.1.y);
+                path.move_to(from.x, from.y);
+                path.line_to(to.x, to.y);
                 if let Some(path) = path.finish() {
                     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
                 }
-                if matches!(shape.kind, ShapeKind::Arrow) {
-                    draw_arrow_head(&mut pixmap, &paint, line.0, line.1, shape.style.width);
+                if matches!(shape.kind, ShapeKind::Arrow { .. }) {
+                    draw_arrow_head(&mut pixmap, &paint, from, to, shape.style.width);
                 }
             }
             ShapeKind::Pen(points) | ShapeKind::Highlighter(points) => {
+                let smoothed = smooth_points(points);
                 let mut path = PathBuilder::new();
-                for (index, point) in points.iter().enumerate() {
+                for (index, point) in smoothed.iter().enumerate() {
                     let x = point.x as f32 - clip_origin.x as f32;
                     let y = point.y as f32 - clip_origin.y as f32;
                     if index == 0 {
@@ -826,19 +988,6 @@ pub fn render_annotations(
         }
     }
     Ok(pixmap.take().to_vec())
-}
-
-fn line_from_bounds(shape: &Shape, bounds: PhysicalRect) -> (tiny_skia::Point, tiny_skia::Point) {
-    // 形状不存方向：导出阶段用包围盒主对角线，与预览绘制的起点/终点一致。
-    let pad = (shape.style.width / 2).max(1) as i32;
-    let x = bounds.x + pad;
-    let y = bounds.y + pad;
-    let w = bounds.width.saturating_sub((pad * 2) as u32) as f32;
-    let h = bounds.height.saturating_sub((pad * 2) as u32) as f32;
-    (
-        tiny_skia::Point::from_xy(x as f32, y as f32),
-        tiny_skia::Point::from_xy(x as f32 + w, y as f32 + h),
-    )
 }
 
 fn draw_arrow_head(
@@ -950,6 +1099,13 @@ mod tests {
         }
     }
 
+    fn line_kind() -> ShapeKind {
+        ShapeKind::Line {
+            start: PhysicalPoint::new(10, 10),
+            end: PhysicalPoint::new(40, 40),
+        }
+    }
+
     #[test]
     fn all_eleven_tools_have_unique_keys() {
         let tools = [
@@ -1012,7 +1168,7 @@ mod tests {
     fn clear_removes_all_shapes_in_one_step() {
         let mut doc = AnnotationDoc::new();
         doc.add(sample_shape(ShapeKind::Rect));
-        doc.add(sample_shape(ShapeKind::Line));
+        doc.add(sample_shape(line_kind()));
         doc.clear();
         assert!(doc.is_empty());
         assert!(doc.undo());
@@ -1159,7 +1315,7 @@ mod tests {
     #[test]
     fn hit_test_uses_precise_geometry_for_lines_and_polylines() {
         let mut doc = AnnotationDoc::new();
-        let mut line = sample_shape(ShapeKind::Line);
+        let mut line = sample_shape(line_kind());
         line.bounds = PhysicalRect::new(10, 10, 30, 30);
         doc.add(line);
         assert!(doc.hit_test(PhysicalPoint::new(20, 20), 2).is_some());
@@ -1187,8 +1343,11 @@ mod tests {
         for kind in [
             ShapeKind::Rect,
             ShapeKind::Ellipse,
-            ShapeKind::Line,
-            ShapeKind::Arrow,
+            line_kind(),
+            ShapeKind::Arrow {
+                start: PhysicalPoint::new(4, 22),
+                end: PhysicalPoint::new(30, 4),
+            },
             ShapeKind::Pen(vec![PhysicalPoint::new(2, 2), PhysicalPoint::new(20, 20)]),
             ShapeKind::Highlighter(vec![PhysicalPoint::new(30, 2), PhysicalPoint::new(50, 20)]),
             ShapeKind::Step { index: 1 },
@@ -1254,5 +1413,101 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn line_and_arrow_keep_drag_direction() {
+        let start = PhysicalPoint::new(90, 80);
+        let end = PhysicalPoint::new(10, 20);
+        for tool in [Tool::Line, Tool::Arrow] {
+            let shape = shape_from_drag(
+                tool,
+                start,
+                end,
+                ShapeStyle::new([0, 0, 0], 3),
+                1,
+                None,
+                None,
+            )
+            .unwrap();
+            let (from, to) = line_endpoints(&shape);
+            assert_eq!(from, start, "{tool:?} 起点不能丢");
+            assert_eq!(to, end, "{tool:?} 终点不能丢，否则箭头方向会反");
+            assert!(
+                shape.bounds.contains(start) && shape.bounds.contains(end),
+                "包围盒仍要覆盖两个端点"
+            );
+        }
+    }
+
+    #[test]
+    fn catmull_rom_passes_through_samples_and_adds_points() {
+        let points = vec![
+            PhysicalPoint::new(0, 0),
+            PhysicalPoint::new(10, 30),
+            PhysicalPoint::new(20, 0),
+        ];
+        let smoothed = smooth_points(&points);
+        assert_eq!(smoothed.first(), Some(&points[0]));
+        assert_eq!(smoothed.last(), Some(&points[2]));
+        assert_eq!(smoothed.len(), 1 + 2 * SMOOTH_SAMPLES);
+        for sample in &points {
+            assert!(smoothed.contains(sample), "曲线必须经过原始采样点");
+        }
+        assert_eq!(
+            smooth_points(&points[..2]),
+            points[..2].to_vec(),
+            "两点不需要平滑"
+        );
+    }
+
+    #[test]
+    fn translate_and_scale_move_all_geometry() {
+        let mut shape = sample_shape(ShapeKind::Pen(vec![
+            PhysicalPoint::new(2, 4),
+            PhysicalPoint::new(12, 14),
+        ]));
+        shape.bounds = PhysicalRect::new(0, 0, 20, 20);
+        shape.translate(5, -3);
+        assert_eq!(shape.bounds, PhysicalRect::new(5, -3, 20, 20));
+        if let ShapeKind::Pen(points) = &shape.kind {
+            assert_eq!(points[0], PhysicalPoint::new(7, 1));
+        } else {
+            panic!("类型被改坏");
+        }
+
+        shape.scale_to(PhysicalRect::new(0, 0, 40, 10));
+        assert_eq!(shape.bounds, PhysicalRect::new(0, 0, 40, 10));
+        if let ShapeKind::Pen(points) = &shape.kind {
+            assert_eq!(points[0], PhysicalPoint::new(4, 2));
+        }
+
+        let mut arrow = sample_shape(ShapeKind::Arrow {
+            start: PhysicalPoint::new(0, 0),
+            end: PhysicalPoint::new(20, 20),
+        });
+        arrow.translate(1, 1);
+        assert_eq!(
+            line_endpoints(&arrow),
+            (PhysicalPoint::new(1, 1), PhysicalPoint::new(21, 21))
+        );
+    }
+
+    #[test]
+    fn palette_has_twelve_unique_colors_and_recent_is_deduped() {
+        let mut unique = PALETTE_12.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 12);
+
+        let mut recent = Vec::new();
+        for color in PALETTE_12 {
+            push_recent_color(&mut recent, color);
+        }
+        assert_eq!(recent.len(), RECENT_COLORS_MAX);
+        assert_eq!(recent[0], PALETTE_12[11], "最近使用的在最前");
+        push_recent_color(&mut recent, PALETTE_12[11]);
+        assert_eq!(recent.len(), RECENT_COLORS_MAX, "重复颜色不重复占位");
+        assert_eq!(recent[0], PALETTE_12[11]);
     }
 }
