@@ -29,11 +29,14 @@ MinVersion=10.0.17763
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+; 中文语言包不是所有 Inno Setup 安装都附带；缺失时不要让安装包编译失败。
+; 需要中文安装界面时，把 ChineseSimplified.isl 放到仓库内并改用相对路径引用。
 
 [Files]
 Source: "..\target\x86_64-pc-windows-msvc\release\pinframe.exe"; DestDir: "{app}"; DestName: "pinframe.exe"; Flags: ignoreversion; Check: Is64BitInstallMode
+#if FileExists("..\target\aarch64-pc-windows-msvc\release\pinframe.exe")
 Source: "..\target\aarch64-pc-windows-msvc\release\pinframe.exe"; DestDir: "{app}"; DestName: "pinframe.exe"; Flags: ignoreversion; Check: IsARM64
+#endif
 Source: "..\LICENSE-MIT"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\NOTICE"; DestDir: "{app}\licenses"; Flags: ignoreversion

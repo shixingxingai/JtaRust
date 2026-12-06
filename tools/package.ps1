@@ -71,12 +71,16 @@ if (-not $iscc) {
 }
 if (Test-Path $iscc) {
     & $iscc "/DAppVersion=$Version" $iss
-    if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败" }
-    $setup = Get-ChildItem -Path $dist -Filter "Pinframe-setup-$Version.exe" | Select-Object -First 1
-    if ($setup) {
-        $artifacts += $setup.FullName
-        if (-not $NoSign -and $env:SIGNTOOL -and $env:PINFRAME_PFX) {
-            & $env:SIGNTOOL sign /f $env:PINFRAME_PFX /p $env:PINFRAME_PFX_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $setup.FullName
+    if ($LASTEXITCODE -ne 0) {
+        # 安装包是可选交付物：编译失败不应阻断便携版/校验和的发布。
+        Write-Warning "SKIP 安装包：Inno Setup 编译失败（便携版继续发布）。"
+    } else {
+        $setup = Get-ChildItem -Path $dist -Filter "Pinframe-setup-$Version.exe" | Select-Object -First 1
+        if ($setup) {
+            $artifacts += $setup.FullName
+            if (-not $NoSign -and $env:SIGNTOOL -and $env:PINFRAME_PFX) {
+                & $env:SIGNTOOL sign /f $env:PINFRAME_PFX /p $env:PINFRAME_PFX_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $setup.FullName
+            }
         }
     }
 } else {
