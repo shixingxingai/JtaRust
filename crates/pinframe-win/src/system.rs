@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
     STD_OUTPUT_HANDLE, SetStdHandle,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW,
@@ -46,6 +47,20 @@ const TRAY_CALLBACK: u32 = WM_USER + 1;
 const WM_COPYDATA: u32 = 0x004A;
 const SINGLETON_TITLE: &str = "Pinframe.SingletonIPC";
 const TRAY_CLASS: &str = "Pinframe.TrayWindow";
+
+/// 托盘图标优先用 exe 里嵌的资源图标（winresource 写入 ID 1），
+/// 这样换 `assets/icons/app.ico` 后托盘也同步，不会退回系统默认图标。
+unsafe fn app_icon() -> isize {
+    let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if module != 0 {
+        // MAKEINTRESOURCEW(1)：资源 ID 以小整数指针形式传入。
+        let icon = unsafe { LoadIconW(module, std::ptr::without_provenance::<u16>(1)) };
+        if icon != 0 {
+            return icon;
+        }
+    }
+    unsafe { LoadIconW(0, IDI_APPLICATION) }
+}
 const SINGLE_CLASS: &str = "Pinframe.SingletonWindow";
 
 fn wide(value: &str) -> Vec<u16> {
@@ -350,7 +365,7 @@ impl WinTray {
         data.uID = 1;
         data.uFlags = NIF_ICON | NIF_MESSAGE;
         data.uCallbackMessage = TRAY_CALLBACK;
-        data.hIcon = unsafe { LoadIconW(0, IDI_APPLICATION) };
+        data.hIcon = unsafe { app_icon() };
         to_u16_slice("Pinframe", &mut data.szTip);
         data
     }
@@ -426,7 +441,7 @@ fn tray_thread(
             data.uID = 1;
             data.uFlags = NIF_ICON | NIF_MESSAGE;
             data.uCallbackMessage = TRAY_CALLBACK;
-            data.hIcon = LoadIconW(0, IDI_APPLICATION);
+            data.hIcon = app_icon();
             to_u16_slice("Pinframe", &mut data.szTip);
             Shell_NotifyIconW(NIM_ADD, &data);
         }

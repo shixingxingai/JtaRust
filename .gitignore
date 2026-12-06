@@ -19,3 +19,4 @@ lcov.info
 /tools/*
 !/tools/package.ps1
 !/tools/sign-dev.ps1
+!/tools/make-icon.ps1
