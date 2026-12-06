@@ -931,6 +931,9 @@ impl Pin {
             self.renderer
                 .update_texture(&self.device, &self.queue, *id, delta);
         }
+        for id in &output.textures_delta.free {
+            self.renderer.free_texture(id);
+        }
         let jobs = ctx.tessellate(output.shapes, pixels_per_point);
         let mut encoder = self
             .device
@@ -1131,7 +1134,7 @@ pub(crate) fn gpu_for(
             label: Some("pinframe-pin"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::default(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
         },
         None,
     ))

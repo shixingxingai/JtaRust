@@ -14,7 +14,9 @@ pub mod system;
 mod wgc;
 pub mod window;
 
-pub use system::{WinAutostart, WinHotkeys, WinSingleInstance, WinTray, attach_console};
+pub use system::{
+    WinAutostart, WinHotkeys, WinSingleInstance, WinTray, attach_console, trim_working_set,
+};
 pub use window::WinWindow;
 
 use std::sync::Once;

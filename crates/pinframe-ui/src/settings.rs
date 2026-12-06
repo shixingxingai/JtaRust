@@ -99,19 +99,29 @@ impl SettingsApp {
             } else {
                 "Pinframe Settings"
             })
-            .with_inner_size(winit::dpi::LogicalSize::new(580.0_f32, 640.0_f32));
+            .with_inner_size(winit::dpi::LogicalSize::new(580.0_f32, 360.0_f32));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .context("创建设置窗口失败")?,
         );
         self.init(&window)?;
+        // 从托盘/热键打开时也把窗口提到前台，避免设置窗藏在别的窗口后面。
+        window.focus_window();
         self.window = Some(window);
         Ok(())
     }
 
     /// 返回 `true` 表示设置窗口已关闭，hub 可以释放这个 view。
     pub(crate) fn handle_event(&mut self, event: WindowEvent) -> bool {
+        // 设置窗口此前只处理 Resized/Redraw，没有把鼠标键盘事件交给 egui，
+        // 结果窗口能画出来却完全点不动。这里统一转发并让 egui 请求重绘。
+        if let (Some(state), Some(window)) = (self.egui_state.as_mut(), self.window.as_ref()) {
+            let response = state.on_window_event(window.as_ref(), &event);
+            if response.repaint {
+                window.request_redraw();
+            }
+        }
         match event {
             WindowEvent::CloseRequested
             | WindowEvent::KeyboardInput {
@@ -179,11 +189,13 @@ impl SettingsApp {
             .context("设置窗口 surface 失败")?;
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats[0];
+        // 必须用窗口真实物理尺寸；125% 缩放下硬编码逻辑尺寸会只渲染左上角，右侧/底部留白。
+        let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: 580,
-            height: 640,
+            width: size.width.max(1),
+            height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
@@ -228,6 +240,49 @@ impl SettingsApp {
                         "Pinframe Settings"
                     });
                     ui.separator();
+                    // 常规项放在最外层并默认展开：开机自启不该藏在折叠面板里。
+                    ui.group(|ui| {
+                        let view = &mut self.options.view;
+                        ui.strong(if zh { "常规" } else { "General" });
+                        ui.checkbox(
+                            &mut view.start_with_windows,
+                            if zh {
+                                "开机自启（当前用户）"
+                            } else {
+                                "Start with Windows (current user)"
+                            },
+                        );
+                        ui.checkbox(
+                            &mut view.single_instance,
+                            if zh {
+                                "单实例运行"
+                            } else {
+                                "Single instance"
+                            },
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(if zh { "主题" } else { "Theme" });
+                            egui::ComboBox::from_id_salt("pinframe-theme")
+                                .selected_text(view.theme.clone())
+                                .show_ui(ui, |ui| {
+                                    for option in ["system", "light", "dark"] {
+                                        ui.selectable_value(
+                                            &mut view.theme,
+                                            option.to_string(),
+                                            option,
+                                        );
+                                    }
+                                });
+                        });
+                        let hint = if zh {
+                            "自启项写入 HKCU\\...\\Run，取消勾选即删除。"
+                        } else {
+                            "Stored in HKCU\\...\\Run; unchecking removes it."
+                        };
+                        ui.label(hint).on_hover_text(
+                            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Pinframe",
+                        );
+                    });
                     ui.collapsing(if zh { "全局热键" } else { "Hotkeys" }, |ui| {
                         let view = &mut self.options.view;
                         hotkey_row(ui, zh, "截图", &mut view.capture_hotkey);
@@ -355,32 +410,6 @@ impl SettingsApp {
                                 }),
                             );
                             ui.checkbox(
-                                &mut view.start_with_windows,
-                                if zh {
-                                    "开机自启"
-                                } else {
-                                    "Start with Windows"
-                                },
-                            );
-                            ui.checkbox(
-                                &mut view.single_instance,
-                                if zh { "单实例" } else { "Single instance" },
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(if zh { "主题" } else { "Theme" });
-                                egui::ComboBox::from_id_salt("pinframe-theme")
-                                    .selected_text(view.theme.clone())
-                                    .show_ui(ui, |ui| {
-                                        for option in ["system", "light", "dark"] {
-                                            ui.selectable_value(
-                                                &mut view.theme,
-                                                option.to_string(),
-                                                option,
-                                            );
-                                        }
-                                    });
-                            });
-                            ui.checkbox(
                                 &mut view.history_enabled,
                                 if zh {
                                     "保留截图历史（v1.1）"
@@ -451,6 +480,9 @@ impl SettingsApp {
         };
         for (id, delta) in &output.textures_delta.set {
             renderer.update_texture(device, queue, *id, delta);
+        }
+        for id in &output.textures_delta.free {
+            renderer.free_texture(id);
         }
         let jobs = ctx.tessellate(output.shapes, ppp);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

@@ -692,6 +692,7 @@ fn capture_flow(repeat: bool) -> Result<()> {
     let (target, result) = match &outcome {
         pinframe_ui::overlay::Outcome::Cancelled => {
             transition(AppEvent::OverlayCancelled);
+            pinframe_win::trim_working_set();
             return Ok(());
         }
         pinframe_ui::overlay::Outcome::Selected(result) => {
@@ -707,6 +708,8 @@ fn capture_flow(repeat: bool) -> Result<()> {
     transition(AppEvent::PointerUp { valid: true });
     transition(AppEvent::Commit(target));
     let image = finish_image(&frame, result, font.as_deref())?;
+    // 冻结帧已经裁剪成成品图，尽早释放整屏 RGBA，避免和剪贴板 DIB 同时占内存。
+    drop(frame);
     match target {
         CommitTarget::Clipboard => {
             backend.write_image(&image).context("写入剪贴板失败")?;
@@ -718,6 +721,7 @@ fn capture_flow(repeat: bool) -> Result<()> {
         CommitTarget::Pin => create_pin(image),
     }
     transition(AppEvent::CommitDone);
+    pinframe_win::trim_working_set();
     Ok(())
 }
 
@@ -893,7 +897,9 @@ fn spawn_settings() {
         default_opacity: config.pin.default_opacity,
         max_megapixels: config.pin.max_total_megapixels,
         scale_step: config.pin.scale_step,
-        start_with_windows: config.general.start_with_windows,
+        start_with_windows: WinAutostart
+            .is_enabled()
+            .unwrap_or(config.general.start_with_windows),
         single_instance: config.general.single_instance,
         theme: config.general.theme.clone(),
         capture_backend: config.capture.backend.clone(),
@@ -932,7 +938,18 @@ fn spawn_settings() {
         updated.pin.default_opacity = next.default_opacity.clamp(0.1, 1.0);
         updated.pin.max_total_megapixels = next.max_megapixels.clamp(1, 128);
         updated.pin.scale_step = next.scale_step.clamp(0.01, 0.5);
-        updated.general.start_with_windows = next.start_with_windows;
+        let autostart = if next.start_with_windows {
+            WinAutostart.enable()
+        } else {
+            WinAutostart.disable()
+        };
+        if let Err(err) = autostart {
+            warn!(%err, "设置开机自启失败");
+            notify("开机自启设置失败", &err.to_string());
+            updated.general.start_with_windows = WinAutostart.is_enabled().unwrap_or(false);
+        } else {
+            updated.general.start_with_windows = next.start_with_windows;
+        }
         updated.general.single_instance = next.single_instance;
         updated.general.theme = next.theme;
         updated.capture.backend =
@@ -948,11 +965,6 @@ fn spawn_settings() {
             return;
         }
         replace_config(updated.clone());
-        if next.start_with_windows {
-            let _ = WinAutostart.enable();
-        } else {
-            let _ = WinAutostart.disable();
-        }
         if let Err(err) = install_hotkeys(&updated, sink.clone(), true) {
             warn!(%err, "重新注册热键失败");
             notify("热键未生效", &err.to_string());

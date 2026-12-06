@@ -29,21 +29,27 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, ReleaseMutex, SetProcessWorkingSetSize,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIM_ADD, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, TPM_LEFTALIGN, TrackPopupMenu,
-    TranslateMessage, WM_COMMAND, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    GetMessageW, IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_COMMAND, WM_CONTEXTMENU,
+    WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const HOTKEY_TEMP_ID: u32 = 0x7FFF;
 const TRAY_CALLBACK: u32 = WM_USER + 1;
+// NOTIFYICON_VERSION_4 的鼠标事件码；Windows 11 的托盘溢出面板会走这一套。
+const NIN_SELECT: u32 = WM_USER;
+const NIN_KEYSELECT: u32 = WM_USER + 1;
 const WM_COPYDATA: u32 = 0x004A;
 const SINGLETON_TITLE: &str = "Pinframe.SingletonIPC";
 const TRAY_CLASS: &str = "Pinframe.TrayWindow";
@@ -329,6 +335,14 @@ fn open_run_key(access: u32) -> Result<HANDLE> {
     }
 }
 
+/// 截图/设置窗口关闭后把工作集还给系统。wgpu 与 D3D12 会保留较大的驱动分配，
+/// 进程常驻时让 Windows 先回收不活跃页，任务管理器里的内存不会一直停在峰值。
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 // ── 托盘与通知 ───────────────────────────────────────────────────────────
 
 pub struct WinTray {
@@ -443,7 +457,12 @@ fn tray_thread(
             data.uCallbackMessage = TRAY_CALLBACK;
             data.hIcon = app_icon();
             to_u16_slice("Pinframe", &mut data.szTip);
-            Shell_NotifyIconW(NIM_ADD, &data);
+            if Shell_NotifyIconW(NIM_ADD, &data) != 0 {
+                // 明确使用 V4 事件：左键是 NIN_SELECT，右键是 WM_CONTEXTMENU。
+                // Windows 11 的托盘溢出窗口对 V4 的支持比 legacy WM_RBUTTONUP 稳定。
+                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                Shell_NotifyIconW(NIM_SETVERSION, &data);
+            }
         }
         let mut message = MSG {
             hwnd: 0,
@@ -458,7 +477,15 @@ fn tray_thread(
                 sink((message.wParam & 0xFFFF) as u32);
             } else if message.message == TRAY_CALLBACK {
                 let low = (message.lParam & 0xFFFF) as u32;
-                if low == WM_RBUTTONUP {
+                if low == WM_RBUTTONUP
+                    || low == WM_CONTEXTMENU
+                    || low == WM_LBUTTONUP
+                    || low == NIN_SELECT
+                    || low == NIN_KEYSELECT
+                {
+                    // 左右键都打开同一个菜单：托盘图标在 Windows 11 溢出区时，
+                    // 右键事件可能被外壳吞掉；左键菜单保证“设置/退出”始终可达。
+                    // 菜单里的“截图”仍然是一键入口。
                     let mut cursor = POINT { x: 0, y: 0 };
                     if GetCursorPos(&mut cursor) == 0 {
                         continue;
@@ -473,17 +500,24 @@ fn tray_thread(
                             label.as_ptr(),
                         );
                     }
-                    TrackPopupMenu(
+                    // 托盘菜单必须先拿到前台，否则 Windows 会在菜单弹出的同一瞬间
+                    // 把它关掉（常见表现就是右键没反应）。TPM_RETURNCMD 直接返回
+                    // 选中的命令，避免依赖弹出菜单消息的回传顺序。
+                    SetForegroundWindow(hwnd);
+                    let command = TrackPopupMenu(
                         popup,
-                        TPM_LEFTALIGN,
+                        TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
                         cursor.x,
                         cursor.y,
                         0,
                         hwnd,
                         std::ptr::null::<RECT>(),
                     );
-                } else if low == WM_LBUTTONUP {
-                    sink(0); // 左键 = 截图
+                    let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::DestroyMenu(popup);
+                    if command != 0 {
+                        sink(command as u32);
+                    }
                 }
             }
             TranslateMessage(&message);

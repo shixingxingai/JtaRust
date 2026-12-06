@@ -5,8 +5,8 @@
 //! 不负责抓屏（`pinframe-win`）、不负责落盘（`pinframe-app`），也不做标注（M3）。
 //!
 //! **渲染链路**（§8.5）：wgpu surface + `egui_wgpu::Renderer`。冻结帧作为一张纹理铺满，
-//! 压暗 / 边框 / 准星 / 放大镜 / 文字全部由 egui 绘制——M3 的马赛克、模糊等 shader 再以
-//! 自定义 `egui_wgpu::Callback` 接入，不需要换渲染框架。
+//! 压暗 / 边框 / 准星 / 放大镜 / 文字全部由 egui 绘制，标注图元同样走 egui，
+//! 不需要为单一工具再维护一套 shader。
 //!
 //! 文字依赖字体：默认 egui 字体不含中文，`pinframe-app` 会把系统字体（SimHei）传进来；
 //! 拿不到时工具栏退回英文，功能不受影响。
@@ -27,7 +27,7 @@ use winit::window::{CursorIcon, Window, WindowLevel};
 
 use pinframe_core::annotation::{
     AnnotationDoc, PALETTE_12, RECENT_COLORS_MAX, Shape, ShapeId, ShapeKind, ShapeStyle, Tool,
-    apply_pixel_effects, push_recent_color, shape_from_drag, smooth_points, text_bounds,
+    push_recent_color, shape_from_drag, smooth_points, text_bounds,
 };
 use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
 
@@ -156,8 +156,8 @@ pub enum Outcome {
     Pin(CaptureResult),
 }
 
-/// 未选区压暗：黑色 55% 不透明度等价于原亮度 45%（§9.2）。
-const DIM_ALPHA: u8 = 140;
+/// 未选区压暗：egui/wgpu 在线性空间混合，sRGB 下 alpha=210 才得到约 45% 原亮度（§9.2）。
+const DIM_ALPHA: u8 = 210;
 /// 选区边框宽度（物理像素）。
 const BORDER: i32 = 2;
 /// 产品强调色 `#FF3B30`。
@@ -204,7 +204,7 @@ pub(crate) fn shared_gpu() -> Option<&'static GpuContext> {
                 label: Some("pinframe-overlay"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::default(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
         ))
@@ -280,8 +280,6 @@ impl Overlay {
             egui: egui::Context::default(),
             egui_state: None,
             texture: None,
-            preview_texture: None,
-            preview_version: 0,
             cursor: (0, 0),
             selection: preselect,
             drag: None,
@@ -292,6 +290,11 @@ impl Overlay {
             recent,
             draw: None,
             text_editor: None,
+            ime_composing: false,
+            ime_preedit: String::new(),
+            text_editor_rect: None,
+            pending_text_commit: None,
+            last_ime_commit: None,
             selected: None,
             shape_drag: None,
             shape_preview: None,
@@ -310,7 +313,7 @@ impl Overlay {
             ),
         };
 
-        // 无人值守验收钩子：自动往选区里放两个图元（矢量 + 马赛克），
+        // 无人值守验收钩子：自动往选区里放一个矢量图元，
         // 用来确认「覆盖层标注 → CPU 光栅化 → 剪贴板/落盘」整条链路。
         if std::env::var_os("PINFRAME_OVERLAY_AUTOANNOTATE").is_some()
             && let Some(rect) = app.autoselect
@@ -323,14 +326,6 @@ impl Overlay {
                 style,
                 bounds: inner,
             });
-            if let Some(small) = inner.inset(16) {
-                app.doc.add(Shape {
-                    id: pinframe_core::annotation::ShapeId(0),
-                    kind: ShapeKind::Mosaic { block: 8 },
-                    style,
-                    bounds: small,
-                });
-            }
             app.doc_version = 1;
         }
         Ok(app)
@@ -350,9 +345,6 @@ pub(crate) struct Overlay {
     egui: egui::Context,
     egui_state: Option<egui_winit::State>,
     texture: Option<egui::TextureHandle>,
-    /// 马赛克/模糊预览纹理：与导出共用 `pinframe_core::annotation` 的像素函数。
-    preview_texture: Option<egui::TextureHandle>,
-    preview_version: u64,
     cursor: (i32, i32),
     selection: Option<PhysicalRect>,
     drag: Option<Drag>,
@@ -365,6 +357,17 @@ pub(crate) struct Overlay {
     recent: Vec<[u8; 3]>,
     draw: Option<DrawShape>,
     text_editor: Option<TextEditor>,
+    /// 输入法正在组字（拼音候选未上屏）；此时 Enter/Esc 要先交给 IME。
+    ime_composing: bool,
+    /// 输入法当前组字串，绘制在文字编辑框里。
+    ime_preedit: String,
+    /// 文字编辑框在屏幕上的矩形（points），用于区分「点框内」和「点框外提交」。
+    text_editor_rect: Option<Rect>,
+    /// Enter 已按下，等输入法 Commit 写入缓冲后再真正提交。
+    pending_text_commit: Option<std::time::Instant>,
+    /// 最近一次输入法 Commit 时间。输入法会吃掉 Enter 的按下事件，
+    /// 只在随后的抬起事件里补一次「提交」。
+    last_ime_commit: Option<std::time::Instant>,
     /// 图元选中（ANN-08）：选中后显示 8 控制点，可拖动/缩放/Delete 删除。
     selected: Option<ShapeId>,
     /// 拖动/缩放中的预览，松手才写一次 `Modify`，避免每帧污染撤销栈。
@@ -414,6 +417,11 @@ impl Overlay {
         );
         window.set_cursor(CursorIcon::Crosshair);
         window.set_cursor_visible(true);
+        // 覆盖层需要键盘焦点才能收到 Esc/Enter、工具键和 IME；打开时主动置前，
+        // 关闭后系统会把焦点还给原来的前台窗口。
+        window.focus_window();
+        // IME 只在文字编辑期间开启：否则 Q/W/E… 这些工具快捷键会被输入法吃掉。
+        window.set_ime_allowed(false);
         if let Some(host) = self.options.host.as_ref()
             && let Ok(handle) = window.window_handle()
             && let Err(err) = host.attach(handle.as_raw())
@@ -512,25 +520,74 @@ impl Overlay {
                             self.drag = Some(Drag::Move { grab: self.cursor });
                         }
                     }
+                    Some(Drag::Resize { handle, original }) => {
+                        let resized = resized_rect(original, handle, self.cursor);
+                        self.selection = Some(clamp_resized(resized, self.size));
+                    }
                     None => {}
                 }
                 if self.text_editor.is_some() {
                     self.move_ime();
                 }
+                self.update_cursor();
                 self.request_redraw();
             }
             WindowEvent::Ime(ime) => {
-                // winit/egui 会处理候选框文本；这里只把输入法候选框挪到当前文字图元旁（R1）。
+                // egui 不再接管文字输入（没有 TextEdit）；这里直接维护文本缓冲，
+                // 输入法上屏时追加到编辑器，候选串单独保存用于绘制。
+                match &ime {
+                    winit::event::Ime::Preedit(text, _) => {
+                        // Windows 拼音用 `'` 分隔音节；编辑框里显示成 a'b'c 很怪，
+                        // 去掉分隔符，组字本身仍由系统候选窗负责。
+                        self.ime_preedit = text.replace('\'', "");
+                        self.ime_composing = !self.ime_preedit.is_empty();
+                    }
+                    winit::event::Ime::Commit(text) => {
+                        if let Some(editor) = self.text_editor.as_mut() {
+                            editor.value.push_str(text);
+                        }
+                        self.ime_preedit.clear();
+                        self.ime_composing = false;
+                        // 输入法提交完通常还会送来 Enter 的抬起事件；记下时间，
+                        // 让这次 Enter 直接完成标注，而不是要求用户再按一次。
+                        self.last_ime_commit = Some(std::time::Instant::now());
+                    }
+                    winit::event::Ime::Disabled => {
+                        self.ime_preedit.clear();
+                        self.ime_composing = false;
+                    }
+                    winit::event::Ime::Enabled => {}
+                }
+                tracing::trace!(?ime, composing = self.ime_composing, "覆盖层输入法事件");
                 self.move_ime();
-                let _ = ime;
                 self.request_redraw();
             }
             WindowEvent::MouseInput { state, button, .. } if !self.pointer_over_toolbar() => {
+                // 工具条、文字编辑框等 egui 控件已经消费了这次点击：
+                // 不能再走选区/提交逻辑，否则点进文本框会把编辑框关掉。
+                if consumed {
+                    return false;
+                }
                 let point = self.cursor;
+                if self.text_editor.is_some()
+                    && self.text_editor_rect.is_some_and(|rect| {
+                        let ppp = self
+                            .window
+                            .as_ref()
+                            .map(|window| window.scale_factor() as f32)
+                            .unwrap_or(1.0);
+                        rect.contains(pos2(point.0 as f32 / ppp, point.1 as f32 / ppp))
+                    })
+                {
+                    return false;
+                }
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
-                        if self.text_editor.take().is_some() {
+                        if self.text_editor.is_some() {
                             // 点编辑器外即提交文字图元。
+                            self.pending_text_commit = None;
+                            self.ime_preedit.clear();
+                            self.ime_composing = false;
                             self.commit_text_editor();
                             self.request_redraw();
                             return false;
@@ -557,6 +614,12 @@ impl Overlay {
                                         value: String::new(),
                                         shape: None,
                                     });
+                                    self.ime_preedit.clear();
+                                    self.ime_composing = false;
+                                    self.pending_text_commit = None;
+                                    if let Some(window) = self.window.as_ref() {
+                                        window.set_ime_allowed(true);
+                                    }
                                     if let Some(host) = self.options.host.as_ref() {
                                         host.set_ime_position(point.0, point.1);
                                     }
@@ -572,6 +635,19 @@ impl Overlay {
                                     return self.outcome.is_some();
                                 }
                             }
+                        }
+                        // 选区边框优先响应缩放：没有选中标注图元时，8 个控制点
+                        // 直接调整截图大小，而不是重新拉一个选区。
+                        if self.selected.is_none()
+                            && self.armed_tool.is_none()
+                            && let Some(selection) = self.selection
+                            && let Some(handle) = handle_at(selection, point, 8)
+                        {
+                            self.drag = Some(Drag::Resize {
+                                handle,
+                                original: selection,
+                            });
+                            return self.outcome.is_some();
                         }
                         let inside = self.selection.is_some_and(|rect| {
                             rect.contains(PhysicalPoint::new(point.0, point.1))
@@ -695,20 +771,57 @@ impl Overlay {
                 let control = self.modifiers.control_key();
                 let step = if shift { 10 } else { 1 };
 
-                // 文字编辑态：单字母与 Ctrl+A 一律让位给输入（§5.6 冲突规则）。
+                // 文字编辑态：自己维护缓冲，避免 egui TextEdit 焦点/IME 状态
+                // 在覆盖层这种非普通窗口中丢事件。
                 if self.text_editor.is_some() {
-                    match &event.logical_key {
-                        Key::Named(NamedKey::Escape) if pressed => {
-                            self.text_editor = None;
-                            self.request_redraw();
+                    let composing = self.ime_composing;
+                    let value_len = self
+                        .text_editor
+                        .as_ref()
+                        .map(|editor| editor.value.len())
+                        .unwrap_or(0);
+                    tracing::trace!(?event.logical_key, pressed, composing, value_len, "文字编辑框按键");
+                    let mut cancel = false;
+                    if let Some(editor) = self.text_editor.as_mut() {
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Escape) if pressed && !self.ime_composing => {
+                                cancel = true;
+                            }
+                            Key::Named(NamedKey::Enter) if pressed => {
+                                // 输入法仍在拼写时先等它提交；80ms 后若还没收到
+                                // Commit，就把 preedit 当作正文兜底提交。
+                                self.pending_text_commit = Some(std::time::Instant::now());
+                            }
+                            Key::Named(NamedKey::Enter)
+                                if !pressed
+                                    && self.pending_text_commit.is_none()
+                                    && self.last_ime_commit.is_some_and(|at| {
+                                        at.elapsed() < std::time::Duration::from_millis(250)
+                                    }) =>
+                            {
+                                // 输入法把 Enter 按下吃掉用于 Commit，只留下抬起；
+                                // 这次抬起也视为「完成」。
+                                self.pending_text_commit = Some(std::time::Instant::now());
+                            }
+                            Key::Named(NamedKey::Backspace) if pressed => {
+                                editor.value.pop();
+                            }
+                            Key::Character(text) if pressed && !control && !self.ime_composing => {
+                                editor.value.push_str(text);
+                            }
+                            _ => {}
                         }
-                        Key::Named(NamedKey::Enter) if pressed => {
-                            // Enter / Ctrl+Enter 都提交（§5.6）。
-                            self.commit_text_editor();
-                            self.request_redraw();
-                        }
-                        _ => {}
                     }
+                    if cancel {
+                        self.text_editor = None;
+                        self.pending_text_commit = None;
+                        self.ime_preedit.clear();
+                        self.ime_composing = false;
+                        if let Some(window) = self.window.as_ref() {
+                            window.set_ime_allowed(false);
+                        }
+                    }
+                    self.request_redraw();
                     return self.outcome.is_some();
                 }
 
@@ -948,7 +1061,7 @@ impl Overlay {
                         label: Some("pinframe-overlay"),
                         required_features: wgpu::Features::empty(),
                         required_limits: wgpu::Limits::default(),
-                        memory_hints: wgpu::MemoryHints::default(),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
                     },
                     None,
                 ))
@@ -1034,9 +1147,15 @@ impl Overlay {
     /// 必须在 `ctx.run()` 之后调用：`max_texture_side` 来自当帧 RawInput，
     /// 提前上传 2560×1440 纹理会被 egui 的默认值 2048 拒绝。
     fn upload_frame_texture(&mut self, ctx: &egui::Context) {
+        // WGC 的 BGRA 帧 alpha 通道为 0（桌面本身不透明）；egui 按未预乘 alpha
+        // 上传会把整张冻结帧变透明，只剩压暗层和工具条。这里统一补成 255。
+        let mut rgba = self.frame.rgba.to_vec();
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [self.frame.width as usize, self.frame.height as usize],
-            &self.frame.rgba,
+            &rgba,
         );
         // 放大镜要最近的像素，不能插值；缩小时用线性避免摩尔纹。
         self.texture = Some(ctx.load_texture(
@@ -1064,6 +1183,11 @@ impl Overlay {
 
     /// 把事件先给 egui；返回 `true` 表示被消费（点在工具栏 / 输入框上）。
     fn forward_to_egui(&mut self, event: &WindowEvent) -> bool {
+        // 文字编辑由覆盖层自己维护缓冲，没有 egui TextEdit；如果仍把 IME
+        // 事件交给 egui-winit，它会在没有文本框时把 IME 关掉。
+        if self.text_editor.is_some() && matches!(event, WindowEvent::Ime(_)) {
+            return false;
+        }
         let (Some(state), Some(window)) = (self.egui_state.as_mut(), self.window.as_ref()) else {
             return false;
         };
@@ -1114,6 +1238,35 @@ impl Overlay {
 
     /// egui 的 `wants_pointer_input()` 只要存在任意 Area 就为真（工具条一悬停就成立），
     /// 不能用来判断「这一下点在工具条上」。这里只认工具条/文字编辑器的实际矩形。
+    /// 根据当前悬停位置切换指针形状：选区边缘显示缩放箭头，选区内显示移动。
+    fn update_cursor(&self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let icon = if self.text_editor.is_some() {
+            CursorIcon::Text
+        } else if self.pointer_over_toolbar() {
+            CursorIcon::Default
+        } else if let Some(Drag::Resize { handle, .. }) = self.drag {
+            cursor_for_handle(handle)
+        } else if self.selected.is_none()
+            && self.armed_tool.is_none()
+            && let Some(selection) = self.selection
+            && let Some(handle) = handle_at(selection, self.cursor, 8)
+        {
+            cursor_for_handle(handle)
+        } else if self.armed_tool.is_none()
+            && self
+                .selection
+                .is_some_and(|rect| rect.contains(PhysicalPoint::new(self.cursor.0, self.cursor.1)))
+        {
+            CursorIcon::Move
+        } else {
+            CursorIcon::Crosshair
+        };
+        window.set_cursor(icon);
+    }
+
     fn pointer_over_toolbar(&self) -> bool {
         let ppp = self.egui.pixels_per_point().max(0.1);
         let point = pos2(self.cursor.0 as f32 / ppp, self.cursor.1 as f32 / ppp);
@@ -1243,6 +1396,23 @@ impl Overlay {
         let Some(editor) = self.text_editor.take() else {
             return;
         };
+        if let Some(window) = self.window.as_ref() {
+            window.set_ime_allowed(false);
+        }
+        tracing::debug!(value = %editor.value, composing = self.ime_composing, "提交文字编辑器");
+        if editor.value.trim().is_empty() {
+            if let Some(id) = editor.shape
+                && self.doc.remove(id)
+            {
+                self.bump_doc_version();
+            }
+            return;
+        }
+        tracing::debug!(
+            chars = editor.value.chars().count(),
+            text = %editor.value,
+            "提交文字图元"
+        );
         let font = self.options.font.as_deref();
         let size = text_bounds(font, &editor.value, 18.0);
         let bounds = PhysicalRect::new(
@@ -1284,43 +1454,6 @@ impl Overlay {
         }
     }
 
-    /// 马赛克/模糊的预览走与导出相同的 core 像素函数；文档没变就不重传纹理。
-    fn sync_preview_texture(&mut self, ctx: &egui::Context) {
-        if self.doc_version == self.preview_version {
-            return;
-        }
-        self.preview_version = self.doc_version;
-        let pixel_shapes = self.doc.shapes().iter().any(|shape| {
-            matches!(
-                shape.kind,
-                ShapeKind::Mosaic { .. } | ShapeKind::Blur { .. }
-            )
-        });
-        if !pixel_shapes {
-            self.preview_texture = None;
-            return;
-        }
-        let rgba = apply_pixel_effects(
-            self.frame.rgba.to_vec(),
-            self.frame.width,
-            self.frame.height,
-            &self.doc,
-        );
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [self.frame.width as usize, self.frame.height as usize],
-            &rgba,
-        );
-        self.preview_texture = Some(ctx.load_texture(
-            "pinframe-annotated-preview",
-            image,
-            egui::TextureOptions {
-                magnification: egui::TextureFilter::Nearest,
-                minification: egui::TextureFilter::Linear,
-                ..Default::default()
-            },
-        ));
-    }
-
     // ── 渲染 ─────────────────────────────────────────────────────────────
 
     fn render(&mut self) {
@@ -1355,6 +1488,11 @@ impl Overlay {
         };
         for (id, delta) in &output.textures_delta.set {
             renderer.update_texture(device, queue, *id, delta);
+        }
+        // 覆盖层每次重建 Context/纹理；不把 egui 的 free 列表转交给 renderer，
+        // GPU 纹理就会一直留在 renderer 的 HashMap 里（截图多次后内存持续上涨）。
+        for id in &output.textures_delta.free {
+            renderer.free_texture(id);
         }
         let paint_jobs = ctx.tessellate(output.shapes, pixels_per_point);
 
@@ -1411,10 +1549,30 @@ impl Overlay {
 
     /// egui 绘制：图像 → 压暗 → 选区 → 准星 → 放大镜 → 标签 → 工具栏。
     fn paint(&mut self, ctx: &egui::Context) {
+        if let Some(since) = self.pending_text_commit
+            && since.elapsed() >= std::time::Duration::from_millis(80)
+        {
+            // 给输入法 Commit 留出到达时间；超时仍停在 preedit 时用 preedit 兜底，
+            // 避免中文/自动化输入按 Enter 后编辑框一直不提交。
+            if self.ime_composing && !self.ime_preedit.is_empty() {
+                if let Some(editor) = self.text_editor.as_mut() {
+                    editor.value.push_str(&self.ime_preedit);
+                }
+                self.ime_preedit.clear();
+                self.ime_composing = false;
+            }
+            if !self.ime_composing {
+                self.pending_text_commit = None;
+                self.commit_text_editor();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+        } else if self.pending_text_commit.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
         if self.texture.is_none() {
             self.upload_frame_texture(ctx);
         }
-        self.sync_preview_texture(ctx);
         let ppp = ctx.pixels_per_point();
         let to_pt = |value: f32| value / ppp;
         let frame_w = self.frame.width as f32 / ppp;
@@ -1434,7 +1592,7 @@ impl Overlay {
         // 选区拖拽就会被 egui 抢走；工具条仍由独立的 Area 处理。
         let painter = ctx.layer_painter(egui::LayerId::background());
         {
-            if let Some(texture) = self.preview_texture.as_ref().or(self.texture.as_ref()) {
+            if let Some(texture) = self.texture.as_ref() {
                 painter.image(
                     texture.id(),
                     screen,
@@ -1443,7 +1601,7 @@ impl Overlay {
                 );
             }
 
-            let dim = Color32::from_rgba_premultiplied(0, 0, 0, DIM_ALPHA);
+            let dim = Color32::from_rgba_unmultiplied(0, 0, 0, DIM_ALPHA);
             match selection_pt {
                 Some(sel) => {
                     let sel = sel.intersect(screen);
@@ -1519,11 +1677,18 @@ impl Overlay {
             }
 
             self.paint_crosshair(&painter, ppp);
-            self.paint_magnifier(&painter, ppp);
+            // 文字工具下放大镜会挡住正在输入/刚提交的文字，直接不画。
+            if self.armed_tool != Some(Tool::Text) && self.text_editor.is_none() {
+                self.paint_magnifier(&painter, ppp);
+            }
             if let Some(local) = selection {
                 self.paint_size_label(&painter, local, ppp);
             }
-            self.paint_cursor_label(&painter, ppp);
+            // 文字编辑时只显示操作提示；文字工具非编辑态则隐藏颜色/坐标标签，
+            // 避免盖住刚提交的字。
+            if self.text_editor.is_some() || self.armed_tool != Some(Tool::Text) {
+                self.paint_cursor_label(&painter, ppp);
+            }
         }
 
         self.paint_toolbar(ctx, selection, ppp);
@@ -1625,15 +1790,28 @@ impl Overlay {
         let Some(color) = self.frame.pixel_at(x, y) else {
             return;
         };
-        let text = format!(
-            "#{:02X}{:02X}{:02X}  {}, {}",
-            color.r(),
-            color.g(),
-            color.b(),
-            self.frame.origin_x + x,
-            self.frame.origin_y + y
-        );
         let font = FontId::monospace(LABEL_FONT_SIZE);
+        let text = if self.text_editor.is_some() {
+            if self.options.font.is_some() {
+                "Enter 完成 · 点空白处提交 · Esc 取消".to_owned()
+            } else {
+                "Enter or click outside · Esc cancels".to_owned()
+            }
+        } else {
+            format!(
+                "#{:02X}{:02X}{:02X}  {}, {}",
+                color.r(),
+                color.g(),
+                color.b(),
+                self.frame.origin_x + x,
+                self.frame.origin_y + y
+            )
+        };
+        let font = if self.text_editor.is_some() {
+            FontId::proportional(12.0)
+        } else {
+            font
+        };
         let galley = painter.layout_no_wrap(text, font, Color32::WHITE);
         let size = galley.size();
 
@@ -1714,8 +1892,6 @@ impl Overlay {
                                 Tool::Highlighter,
                                 Tool::Text,
                                 Tool::Step,
-                                Tool::Mosaic,
-                                Tool::Blur,
                                 Tool::Eraser,
                             ] {
                                 let label = format!(
@@ -1862,34 +2038,66 @@ impl Overlay {
 
     /// 文字图元的行内编辑框（egui `TextEdit` + winit IME 事件）。
     fn paint_text_editor(&mut self, ctx: &egui::Context, ppp: f32) {
-        let Some(mut editor) = self.text_editor.take() else {
+        let Some(editor) = self.text_editor.as_ref() else {
+            self.text_editor_rect = None;
+            if let Some(window) = self.window.as_ref() {
+                window.set_ime_allowed(false);
+            }
             return;
         };
-        let mut commit = false;
-        egui::Area::new(egui::Id::new("pinframe-text-editor"))
-            .fixed_pos(pos2(
-                editor.origin.0 as f32 / ppp,
-                editor.origin.1 as f32 / ppp,
-            ))
+        let origin = pos2(editor.origin.0 as f32 / ppp, editor.origin.1 as f32 / ppp);
+        let value = editor.value.clone();
+        let preedit = self.ime_preedit.clone();
+        let display = format!("{value}{preedit}");
+        let placeholder = if self.options.font.is_some() {
+            "输入文字…"
+        } else {
+            "Type…"
+        };
+        if let Some(window) = self.window.as_ref() {
+            // egui 没有 TextEdit 在焦点上时会把 IME 关掉；文字编辑期间保持开启，
+            // 候选框和上屏文本才会继续送到这个窗口。
+            window.set_ime_allowed(true);
+        }
+        let response = egui::Area::new(egui::Id::new("pinframe-text-editor"))
+            .fixed_pos(origin)
             .order(egui::Order::Foreground)
             .movable(false)
             .show(ctx, |ui| {
-                let response = ui.text_edit_singleline(&mut editor.value);
-                response.request_focus();
-                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                    commit = true;
-                }
+                egui::Frame::popup(ui.style())
+                    .fill(Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        let empty = display.is_empty();
+                        let text = if empty {
+                            placeholder.to_owned()
+                        } else {
+                            display
+                        };
+                        let color = if empty {
+                            Color32::from_gray(120)
+                        } else {
+                            Color32::BLACK
+                        };
+                        let galley =
+                            ui.painter()
+                                .layout_no_wrap(text, FontId::proportional(18.0), color);
+                        let width = galley.size().x.max(60.0);
+                        let (rect, _) = ui.allocate_exact_size(
+                            vec2(width, galley.size().y.max(20.0)),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().galley(rect.min, galley.clone(), color);
+                        if !empty {
+                            let x = rect.min.x + galley.size().x + 1.0;
+                            ui.painter().line_segment(
+                                [pos2(x, rect.min.y + 2.0), pos2(x, rect.max.y - 2.0)],
+                                egui::Stroke::new(1.0_f32, ACCENT),
+                            );
+                        }
+                    });
             });
-        if commit || editor.value.trim().is_empty() {
-            self.text_editor = None;
-            if commit {
-                // 复用同一套提交逻辑：新建走 add，二次编辑走 modify（ANN-03）。
-                self.text_editor = Some(editor);
-                self.commit_text_editor();
-            }
-        } else {
-            self.text_editor = Some(editor);
-        }
+        self.text_editor_rect = Some(response.response.rect);
     }
 }
 
@@ -2035,11 +2243,10 @@ fn paint_shape(painter: &egui::Painter, shape: &Shape, ppp: f32) {
                 Color32::WHITE,
             );
         }
-        ShapeKind::Mosaic { .. } | ShapeKind::Blur { .. } => {}
     }
 }
 
-/// 选区边框 + 四个角点（角点用强调色，方便看清新选区的边界）。
+/// 选区边框 + 八个控制点（控制点用强调色，并可拖动改大小）。
 fn draw_selection(painter: &egui::Painter, rect: Rect, border: f32, ppp: f32) {
     let border = border.max(1.0);
     painter.rect_stroke(
@@ -2048,17 +2255,28 @@ fn draw_selection(painter: &egui::Painter, rect: Rect, border: f32, ppp: f32) {
         egui::Stroke::new(border, BORDER_COLOR),
         egui::StrokeKind::Inside,
     );
-    let corner = (4.0 / ppp).max(2.0);
-    for corner_rect in [
-        Rect::from_min_size(rect.min, vec2(corner, corner)),
-        Rect::from_min_size(pos2(rect.max.x - corner, rect.min.y), vec2(corner, corner)),
-        Rect::from_min_size(pos2(rect.min.x, rect.max.y - corner), vec2(corner, corner)),
-        Rect::from_min_size(
-            pos2(rect.max.x - corner, rect.max.y - corner),
-            vec2(corner, corner),
-        ),
-    ] {
-        painter.rect_filled(corner_rect, 0.0, ACCENT);
+    // 8 个控制点与标注图元使用同一套 Handle 位置；截图选区也要能拖边改大小。
+    let size = (8.0 / ppp).max(3.0);
+    let mid = rect.center();
+    for handle in Handle::ALL {
+        let center = match handle {
+            Handle::NW => rect.min,
+            Handle::N => pos2(mid.x, rect.min.y),
+            Handle::NE => pos2(rect.max.x, rect.min.y),
+            Handle::E => pos2(rect.max.x, mid.y),
+            Handle::SE => rect.max,
+            Handle::S => pos2(mid.x, rect.max.y),
+            Handle::SW => pos2(rect.min.x, rect.max.y),
+            Handle::W => pos2(rect.min.x, mid.y),
+        };
+        let square = Rect::from_center_size(center, vec2(size, size));
+        painter.rect_filled(square, 1.0, ACCENT);
+        painter.rect_stroke(
+            square,
+            1.0,
+            egui::Stroke::new(1.0_f32, Color32::WHITE),
+            egui::StrokeKind::Outside,
+        );
     }
 }
 
@@ -2068,6 +2286,11 @@ enum Drag {
     Create { anchor: (i32, i32) },
     /// 在选区里按下（或按住空格），正在整块平移。
     Move { grab: (i32, i32) },
+    /// 拖动选区的 8 个控制点之一，调整截图区域大小。
+    Resize {
+        handle: Handle,
+        original: PhysicalRect,
+    },
 }
 
 /// 8 个缩放控制点（ANN-08）。
@@ -2134,6 +2357,15 @@ fn handle_at(rect: PhysicalRect, point: (i32, i32), radius: i32) -> Option<Handl
     })
 }
 
+fn cursor_for_handle(handle: Handle) -> CursorIcon {
+    match handle {
+        Handle::NW | Handle::SE => CursorIcon::NwseResize,
+        Handle::NE | Handle::SW => CursorIcon::NeswResize,
+        Handle::N | Handle::S => CursorIcon::NsResize,
+        Handle::E | Handle::W => CursorIcon::EwResize,
+    }
+}
+
 /// 按控制点把包围盒改成「对角/对边跟随光标」的新矩形，最小 4px。
 fn resized_rect(rect: PhysicalRect, handle: Handle, point: (i32, i32)) -> PhysicalRect {
     let mut left = rect.x;
@@ -2183,6 +2415,17 @@ fn clamp_rect(rect: PhysicalRect, size: (NonZeroU32, NonZeroU32)) -> PhysicalRec
         rect.width,
         rect.height,
     )
+}
+
+/// 缩放选区时边缘可以被拖出屏幕：把四条边夹回帧内，并保留最小 4px。
+fn clamp_resized(rect: PhysicalRect, size: (NonZeroU32, NonZeroU32)) -> PhysicalRect {
+    let width = size.0.get() as i32;
+    let height = size.1.get() as i32;
+    let left = rect.x.clamp(0, width - 4);
+    let top = rect.y.clamp(0, height - 4);
+    let right = (rect.x + rect.width as i32).clamp(left + 4, width);
+    let bottom = (rect.y + rect.height as i32).clamp(top + 4, height);
+    PhysicalRect::new(left, top, (right - left) as u32, (bottom - top) as u32)
 }
 
 fn clamp(value: i64, limit: u32) -> i32 {

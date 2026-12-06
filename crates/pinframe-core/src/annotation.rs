@@ -1,8 +1,8 @@
 //! M3 标注引擎：图元、编辑操作、命中测试与 CPU 光栅化（§5.2 / §9.3）。
 //!
 //! 约束：本模块只处理物理像素与字节，不碰窗口、不碰文件系统。
-//! 预览（egui）与导出（tiny-skia）共用这里的块大小/模糊参数与像素处理函数，
-//! 避免 R15「两条路径算出来的马赛克对不上」。
+//! 预览（egui）与导出（tiny-skia）共用同一份几何参数，避免两条路径算出的
+//! 形状对不上。
 //!
 //! 坐标约定：`Shape` 的 `bounds` 与折线点都是**冻结帧内坐标**（FrameSpace，
 //! 原点 = 虚拟桌面包围盒左上角）。渲染时按选区偏移后写入裁剪图。
@@ -17,7 +17,7 @@ use tiny_skia::{BlendMode, Color, Paint, PathBuilder, Pixmap, Stroke, Transform}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShapeId(pub u64);
 
-/// 11 种标注工具（§5.6 的键位全覆盖；`Eraser` 是删除工具，不产生图元）。
+/// 9 种标注工具（§5.6 的键位；`Eraser` 是删除工具，不产生图元）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tool {
     Rect,
@@ -28,8 +28,6 @@ pub enum Tool {
     Highlighter,
     Text,
     Step,
-    Mosaic,
-    Blur,
     Eraser,
 }
 
@@ -45,8 +43,6 @@ impl Tool {
             Self::Highlighter => 'y',
             Self::Text => 'u',
             Self::Step => 'i',
-            Self::Mosaic => 'o',
-            Self::Blur => 'p',
             Self::Eraser => '0',
         }
     }
@@ -62,8 +58,6 @@ impl Tool {
             Self::Highlighter,
             Self::Text,
             Self::Step,
-            Self::Mosaic,
-            Self::Blur,
             Self::Eraser,
         ]
         .into_iter()
@@ -80,8 +74,6 @@ impl Tool {
             Self::Highlighter => "荧光笔",
             Self::Text => "文字",
             Self::Step => "序号",
-            Self::Mosaic => "马赛克",
-            Self::Blur => "模糊",
             Self::Eraser => "橡皮",
         }
     }
@@ -96,8 +88,6 @@ impl Tool {
             Self::Highlighter => "Marker",
             Self::Text => "Text",
             Self::Step => "Step",
-            Self::Mosaic => "Mosaic",
-            Self::Blur => "Blur",
             Self::Eraser => "Eraser",
         }
     }
@@ -156,12 +146,6 @@ pub enum ShapeKind {
     },
     Step {
         index: u32,
-    },
-    Mosaic {
-        block: u32,
-    },
-    Blur {
-        radius: f32,
     },
 }
 
@@ -473,12 +457,6 @@ pub fn shape_from_drag(
         Tool::Step => ShapeKind::Step {
             index: step_index.max(1),
         },
-        Tool::Mosaic => ShapeKind::Mosaic {
-            block: mosaic_block(bounds.width.min(bounds.height)),
-        },
-        Tool::Blur => ShapeKind::Blur {
-            radius: blur_radius(bounds.width.min(bounds.height) as f32 / 8.0),
-        },
         Tool::Eraser => return None,
     };
     Some(Shape {
@@ -550,19 +528,6 @@ fn catmull_rom(
         axis(p0.x, p1.x, p2.x, p3.x).round() as i32,
         axis(p0.y, p1.y, p2.y, p3.y).round() as i32,
     )
-}
-
-/// 块大小夹紧到 4–32（ANN-05），向上取偶数便于对齐。
-pub fn mosaic_block(requested: u32) -> u32 {
-    requested.clamp(4, 32).max(4)
-}
-
-/// 模糊半径夹紧到 2–20（ANN-05）。
-pub fn blur_radius(requested: f32) -> f32 {
-    if !requested.is_finite() {
-        return 2.0;
-    }
-    requested.clamp(2.0, 20.0).round()
 }
 
 /// 用 `text` 的实际字形包围盒给文字图元定界（无字体时退回粗略估算）。
@@ -659,159 +624,7 @@ fn distance_to_segment(p: PhysicalPoint, a: PhysicalPoint, b: PhysicalPoint) -> 
     (p.x as f32 - px).hypot(p.y as f32 - py)
 }
 
-// ── 像素级效果（预览与导出共用） ─────────────────────────────────────────
-
-/// 对 `rgba` 的 `bounds` 区域做块平均。越界部分自动裁掉。
-pub fn apply_mosaic(
-    rgba: &mut [u8],
-    width: u32,
-    height: u32,
-    bounds: PhysicalRect,
-    requested_block: u32,
-) {
-    let block = mosaic_block(requested_block) as usize;
-    let Some(area) = clip(bounds, width, height) else {
-        return;
-    };
-    let area_x = area.x as usize;
-    let area_y = area.y as usize;
-    let area_end_x = area_x + area.width as usize;
-    let area_end_y = area_y + area.height as usize;
-    let stride = width as usize * 4;
-    for by in (area_y..area_end_y).step_by(block) {
-        for bx in (area_x..area_end_x).step_by(block) {
-            let x_end = (bx + block).min(area_end_x);
-            let y_end = (by + block).min(area_end_y);
-            let mut sum = [0u32; 4];
-            let mut count = 0u32;
-            for y in by..y_end {
-                for x in bx..x_end {
-                    let start = y * stride + x * 4;
-                    for (channel, value) in sum.iter_mut().enumerate() {
-                        *value += rgba[start + channel] as u32;
-                    }
-                    count += 1;
-                }
-            }
-            if count == 0 {
-                continue;
-            }
-            let avg = sum.map(|value| (value / count) as u8);
-            for y in by..y_end {
-                for x in bx..x_end {
-                    let start = y * stride + x * 4;
-                    rgba[start..start + 4].copy_from_slice(&avg);
-                }
-            }
-        }
-    }
-}
-
-/// 两趟 box blur 逼近高斯（§8.5 的可分离采样，半径与导出共用）。
-pub fn apply_blur(
-    rgba: &mut [u8],
-    width: u32,
-    height: u32,
-    bounds: PhysicalRect,
-    requested_radius: f32,
-) {
-    let radius = blur_radius(requested_radius) as usize;
-    let Some(area) = clip(bounds, width, height) else {
-        return;
-    };
-    let stride = width as usize * 4;
-    let mut tmp = vec![0u8; width as usize * height as usize * 4];
-    tmp.copy_from_slice(rgba);
-    box_blur_pass(&tmp, &mut *rgba, stride, area, radius, true);
-    let source = rgba.to_vec();
-    box_blur_pass(&source, &mut *rgba, stride, area, radius, false);
-}
-
-fn box_blur_pass(
-    src: &[u8],
-    dst: &mut [u8],
-    stride: usize,
-    area: PhysicalRect,
-    radius: usize,
-    horizontal: bool,
-) {
-    let outer = (if horizontal { area.width } else { area.height }) as usize;
-    let inner = (if horizontal { area.height } else { area.width }) as usize;
-    let origin_x = area.x as usize;
-    let origin_y = area.y as usize;
-    let sample =
-        |src: &[u8], x: usize, y: usize, channel: usize| src[y * stride + x * 4 + channel] as usize;
-    for outer_index in 0..outer {
-        for channel in 0..4 {
-            let mut sum = 0usize;
-            let mut count = 0usize;
-            // 中心 0 的窗口是 [0, radius]，随后每步移除左端、加入右端。
-            for delta in 0..=radius.min(inner.saturating_sub(1)) {
-                let (x, y) = if horizontal {
-                    (origin_x + outer_index, origin_y + delta)
-                } else {
-                    (origin_x + delta, origin_y + outer_index)
-                };
-                sum += sample(src, x, y, channel);
-                count += 1;
-            }
-            for inner_index in 0..inner {
-                if let Some(leading) = inner_index.checked_sub(radius + 1) {
-                    let (x, y) = if horizontal {
-                        (origin_x + outer_index, origin_y + leading)
-                    } else {
-                        (origin_x + leading, origin_y + outer_index)
-                    };
-                    sum -= sample(src, x, y, channel);
-                    count -= 1;
-                }
-                let trailing = inner_index + radius;
-                if trailing < inner {
-                    let (x, y) = if horizontal {
-                        (origin_x + outer_index, origin_y + trailing)
-                    } else {
-                        (origin_x + trailing, origin_y + outer_index)
-                    };
-                    sum += sample(src, x, y, channel);
-                    count += 1;
-                }
-                let (x, y) = if horizontal {
-                    (origin_x + outer_index, origin_y + inner_index)
-                } else {
-                    (origin_x + inner_index, origin_y + outer_index)
-                };
-                dst[y * stride + x * 4 + channel] = (sum / count.max(1)) as u8;
-            }
-        }
-    }
-}
-
-fn clip(bounds: PhysicalRect, width: u32, height: u32) -> Option<PhysicalRect> {
-    bounds.intersection(PhysicalRect::new(0, 0, width, height))
-}
-
-/// 只应用马赛克/模糊（供预览纹理使用），矢量图元由 egui 直接画。
-pub fn apply_pixel_effects(
-    mut rgba: Vec<u8>,
-    width: u32,
-    height: u32,
-    doc: &AnnotationDoc,
-) -> Vec<u8> {
-    for shape in doc.shapes() {
-        match &shape.kind {
-            ShapeKind::Mosaic { block } => {
-                apply_mosaic(&mut rgba, width, height, shape.bounds, *block);
-            }
-            ShapeKind::Blur { radius } => {
-                apply_blur(&mut rgba, width, height, shape.bounds, *radius);
-            }
-            _ => {}
-        }
-    }
-    rgba
-}
-
-/// 提交时按 z 序重放：先做像素级效果，再用 tiny-skia 画矢量图元（§9.3）。
+/// 提交时按 z 序重放：用 tiny-skia 画矢量图元（§9.3）。
 ///
 /// `base` 已经是选区裁剪后的 RGBA（尺寸 = `width × height`），图元坐标会被
 /// 减去 `clip_origin`，因此越界图元天然不会写进最终图（ANN-10）。
@@ -829,15 +642,7 @@ pub fn render_annotations(
             "底图尺寸不匹配：{width}x{height} 需要 {expected} 字节"
         ));
     }
-    let mut rgba = base.to_vec();
-    for shape in doc.shapes() {
-        let bounds = shape.bounds.offset(-clip_origin.x, -clip_origin.y);
-        match &shape.kind {
-            ShapeKind::Mosaic { block } => apply_mosaic(&mut rgba, width, height, bounds, *block),
-            ShapeKind::Blur { radius } => apply_blur(&mut rgba, width, height, bounds, *radius),
-            _ => {}
-        }
-    }
+    let rgba = base.to_vec();
 
     let mut pixmap = Pixmap::new(width, height).ok_or_else(|| "创建光栅画布失败".to_string())?;
     pixmap.data_mut().copy_from_slice(&rgba);
@@ -984,7 +789,6 @@ pub fn render_annotations(
                     );
                 }
             }
-            ShapeKind::Mosaic { .. } | ShapeKind::Blur { .. } => {}
         }
     }
     Ok(pixmap.take().to_vec())
@@ -1107,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn all_eleven_tools_have_unique_keys() {
+    fn all_nine_tools_have_unique_keys() {
         let tools = [
             Tool::Rect,
             Tool::Ellipse,
@@ -1117,14 +921,12 @@ mod tests {
             Tool::Highlighter,
             Tool::Text,
             Tool::Step,
-            Tool::Mosaic,
-            Tool::Blur,
             Tool::Eraser,
         ];
         let mut keys: Vec<char> = tools.iter().map(|tool| tool.key()).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 11);
+        assert_eq!(keys.len(), 9);
         for tool in tools {
             assert_eq!(Tool::from_key(tool.key()), Some(tool));
         }
@@ -1206,26 +1008,6 @@ mod tests {
     }
 
     #[test]
-    fn mosaic_and_blur_params_are_clamped() {
-        assert_eq!(mosaic_block(1), 4);
-        assert_eq!(mosaic_block(100), 32);
-        assert_eq!(blur_radius(f32::NAN), 2.0);
-        assert_eq!(blur_radius(99.0), 20.0);
-    }
-
-    #[test]
-    fn mosaic_changes_only_the_requested_area() {
-        let mut rgba = vec![0u8; 8 * 8 * 4];
-        for (index, byte) in rgba.iter_mut().enumerate() {
-            *byte = (index % 251) as u8;
-        }
-        let before = rgba.clone();
-        apply_mosaic(&mut rgba, 8, 8, PhysicalRect::new(2, 2, 4, 4), 4);
-        assert_ne!(rgba, before);
-        assert_eq!(rgba[0..8], before[0..8], "区域外像素不动");
-    }
-
-    #[test]
     fn render_clips_shapes_to_selection() {
         let doc = AnnotationDoc::new();
         let mut shape = sample_shape(ShapeKind::Rect);
@@ -1251,26 +1033,12 @@ mod tests {
             Tool::Pen,
             Tool::Highlighter,
             Tool::Step,
-            Tool::Mosaic,
-            Tool::Blur,
         ];
         for tool in tools {
             let shape = shape_from_drag(tool, start, end, style, 7, None, None).unwrap();
             assert!(!shape.bounds.is_empty(), "{tool:?} 应有有效包围盒");
             match (&shape.kind, tool) {
                 (ShapeKind::Step { index }, Tool::Step) => assert_eq!(*index, 7),
-                (ShapeKind::Mosaic { block }, Tool::Mosaic) => {
-                    assert_eq!(
-                        *block,
-                        mosaic_block(shape.bounds.width.min(shape.bounds.height))
-                    )
-                }
-                (ShapeKind::Blur { radius }, Tool::Blur) => {
-                    assert_eq!(
-                        *radius,
-                        blur_radius(shape.bounds.width.min(shape.bounds.height) as f32 / 8.0)
-                    )
-                }
                 (ShapeKind::Highlighter(_), Tool::Highlighter) => {
                     assert_eq!(shape.style.alpha, 110)
                 }
@@ -1364,40 +1132,6 @@ mod tests {
         let out = render_annotations(&base, 64, 64, PhysicalPoint::ORIGIN, &doc, None).unwrap();
         assert_eq!(out.len(), base.len());
         assert_ne!(out, base, "矢量图元应改变像素");
-    }
-
-    #[test]
-    fn pixel_effects_share_parameters_between_preview_and_export() {
-        let mut base = vec![0u8; 32 * 32 * 4];
-        for (index, byte) in base.iter_mut().enumerate() {
-            *byte = (index % 97) as u8;
-        }
-        let mut doc = AnnotationDoc::new();
-        doc.add(sample_shape(ShapeKind::Mosaic { block: 8 }));
-        let mut blur = sample_shape(ShapeKind::Blur { radius: 4.0 });
-        blur.bounds = PhysicalRect::new(12, 12, 12, 12);
-        doc.add(blur);
-
-        let preview = apply_pixel_effects(base.clone(), 32, 32, &doc);
-        let exported =
-            render_annotations(&base, 32, 32, PhysicalPoint::ORIGIN, &doc, None).unwrap();
-        assert_ne!(preview, base);
-        assert_ne!(exported, base);
-        // 同一批参数：马赛克区域在两条路径里都变成块平均值，至少左下角一致。
-        let index = (2 * 32 + 2) * 4;
-        assert_eq!(preview[index..index + 4], exported[index..index + 4]);
-    }
-
-    #[test]
-    fn blur_changes_pixels_only_inside_bounds() {
-        let mut rgba = vec![0u8; 16 * 16 * 4];
-        for (index, byte) in rgba.iter_mut().enumerate() {
-            *byte = (index % 251) as u8;
-        }
-        let before = rgba.clone();
-        apply_blur(&mut rgba, 16, 16, PhysicalRect::new(4, 4, 8, 8), 3.0);
-        assert_ne!(rgba, before);
-        assert_eq!(rgba[0..4], before[0..4], "区域外像素不动");
     }
 
     #[test]

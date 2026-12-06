@@ -8,7 +8,7 @@
 *.iml
 
 /dist
-
+/docs
 .workbuddy/
 
 # 覆盖率产物（CI 的 lcov 与本地 llvm-cov 输出）
