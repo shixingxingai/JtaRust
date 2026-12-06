@@ -170,6 +170,7 @@ impl OverlayWindowHost for AppOverlayHost {
         if let Ok(guard) = self.window.lock()
             && let Some(window) = guard.as_ref()
         {
+            tracing::trace!(x, y, "IME 候选框定位");
             window.set_ime_position(x, y);
         }
     }

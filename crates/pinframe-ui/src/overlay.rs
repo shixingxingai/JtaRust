@@ -405,6 +405,14 @@ impl Overlay {
     pub(crate) fn handle_event(&mut self, event: WindowEvent) -> bool {
         // egui 先吃事件：点在工具栏上时不能再当成「拉选区」。
         let consumed = self.forward_to_egui(&event);
+        if matches!(event, WindowEvent::MouseInput { .. }) {
+            tracing::trace!(
+                ?event,
+                consumed,
+                over_toolbar = self.pointer_over_toolbar(),
+                "覆盖层鼠标按键"
+            );
+        }
 
         match event {
             WindowEvent::CloseRequested => self.finish(Outcome::Cancelled),
@@ -473,7 +481,7 @@ impl Overlay {
                 let _ = ime;
                 self.request_redraw();
             }
-            WindowEvent::MouseInput { state, button, .. } if !consumed => {
+            WindowEvent::MouseInput { state, button, .. } if !self.pointer_over_toolbar() => {
                 let point = self.cursor;
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
@@ -495,6 +503,11 @@ impl Overlay {
                                     return self.outcome.is_some();
                                 }
                                 Tool::Text => {
+                                    tracing::trace!(
+                                        x = point.0,
+                                        y = point.1,
+                                        "文字工具：打开编辑器"
+                                    );
                                     self.text_editor = Some(TextEditor {
                                         origin: point,
                                         value: String::new(),
@@ -569,6 +582,7 @@ impl Overlay {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if !consumed || self.text_editor.is_some() => {
+                tracing::trace!(key = ?event.logical_key, consumed, "覆盖层按键");
                 let pressed = event.state.is_pressed();
                 let shift = self.modifiers.shift_key();
                 let control = self.modifiers.control_key();
@@ -940,6 +954,23 @@ impl Overlay {
             local.width,
             local.height,
         ))
+    }
+
+    /// egui 的 `wants_pointer_input()` 只要存在任意 Area 就为真（工具条一悬停就成立），
+    /// 不能用来判断「这一下点在工具条上」。这里只认工具条/文字编辑器的实际矩形。
+    fn pointer_over_toolbar(&self) -> bool {
+        let ppp = self.egui.pixels_per_point().max(0.1);
+        let point = pos2(self.cursor.0 as f32 / ppp, self.cursor.1 as f32 / ppp);
+        [
+            egui::Id::new("pinframe-toolbar"),
+            egui::Id::new("pinframe-text-editor"),
+        ]
+        .iter()
+        .any(|id| {
+            self.egui
+                .memory(|memory| memory.area_rect(*id))
+                .is_some_and(|rect| rect.contains(point))
+        })
     }
 
     /// 把输入法候选框挪到当前光标/文字图元（物理像素）。
