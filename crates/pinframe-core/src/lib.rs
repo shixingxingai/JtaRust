@@ -6,6 +6,7 @@
 pub mod annotation;
 pub mod export;
 pub mod geom;
+pub mod i18n;
 
 pub use geom::{
     FramePoint, PhysicalPoint, PhysicalRect, PhysicalSize, ScreenPoint, frame_rect_to_screen,

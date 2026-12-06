@@ -8,8 +8,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use pinframe_core::geom::PhysicalRect;
-use pinframe_platform::{CapturePreference, ClipboardImage, Pointer, RawImage, ScreenCapture};
-use pinframe_win::{WinBackend, WinOptions};
+use pinframe_core::i18n::{Key, tr};
+use pinframe_platform::{
+    CapturePreference, ClipboardImage, FileDialog, Pointer, RawImage, SaveOptions, ScreenCapture,
+    SingleInstance,
+};
+use pinframe_win::{WinBackend, WinFileDialog, WinOptions, WinSingleInstance};
 
 /// 等一次抓取的上限。4K 三屏在慢机上也要几秒余量，超过就是真的卡住了。
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -85,6 +89,34 @@ pub fn run() -> Result<i32> {
         }
     };
 
+    // §6.6 / §9.7：截图、全屏、贴图参数在单实例约束下必须转发给已有实例。
+    // `--probe` 是开发诊断（要读本进程的控制台与耗时），`--version/--help/--reset-config`
+    // 是本进程直接处理的例外。
+    let forwardable = matches!(
+        &command,
+        Command::Capture | Command::CaptureFull | Command::PinFile(_)
+    );
+    let _single_guard = if forwardable {
+        let single = WinSingleInstance::new(Arc::new(|_args: Vec<String>| {}));
+        match single.acquire() {
+            Ok(true) => Some(single),
+            Ok(false) => {
+                single
+                    .forward(&args)
+                    .context("把命令行转发给已有实例失败")?;
+                println!("已转发给正在运行的 Pinframe 实例");
+                return Ok(0);
+            }
+            Err(err) => {
+                // 单实例检查失败不应阻断用户显式发起的截图。
+                eprintln!("单实例检查失败（{err}），本次按独立进程执行");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     match command {
         Command::Help => {
             print_help();
@@ -122,7 +154,7 @@ fn print_help() {
          --capture           冻结屏幕并打开选区覆盖层（等同按 F1）；拖拽选区后回车或双击复制\n\
          --capture-full      截取光标所在显示器并复制到剪贴板（不进覆盖层）\n\
          --pin <file>        把本地 PNG/JPG 贴到屏幕（Esc 关闭，Shift+Esc 关全部）\n\
-         --reset-config      删除配置文件后使用默认设置\n\
+         --reset-config      备份配置文件并重建默认设置\n\
          --version, -V       打印版本\n\
          --help, -h          显示本帮助",
         env!("CARGO_PKG_VERSION")
@@ -295,12 +327,17 @@ fn pin_file(path: &str) -> Result<i32> {
     ) {
         anyhow::bail!("图片尺寸超出贴图总像素预算");
     }
+    let backend = backend_from_config(&config);
     let cursor = pinframe_win::cursor_position()
         .map(|point| pinframe_core::geom::PhysicalPoint::new(point.x, point.y));
+    let monitor_id = cursor
+        .and_then(|point| backend.monitor_at(point).ok().flatten())
+        .map(|monitor| monitor.id);
     let item = pinframe_ui::pin::PinImage {
         image,
         position: cursor,
         placement: None,
+        monitor_id,
         persist_key: None,
     };
     let clipboard = pinframe_win::clipboard_writer();
@@ -341,6 +378,9 @@ fn capture_overlay() -> Result<i32> {
         font: font.clone(),
         color: parse_color(&config.annotate.default_color),
         width: u32::from(config.annotate.default_width).clamp(1, 20),
+        magnifier_zoom: config.capture.magnifier_zoom,
+        auto_copy_on_enter: config.capture.auto_copy_on_enter,
+        font_size: f32::from(config.annotate.font_size).clamp(8.0, 96.0),
         recent_colors: config
             .annotate
             .recent_colors
@@ -348,7 +388,20 @@ fn capture_overlay() -> Result<i32> {
             .map(|value| parse_color(value))
             .collect(),
         preselect: None,
-        copy_text: None,
+        copy_text: {
+            let clipboard = backend.clone();
+            Some(std::sync::Arc::new(move |text: &str| {
+                if let Err(err) = clipboard.write_text(text) {
+                    eprintln!("复制色值失败：{err}");
+                }
+            }))
+        },
+        window_at: {
+            let pointer = backend.clone();
+            Some(std::sync::Arc::new(move |point| {
+                pointer.window_at(point).ok().flatten().map(|hit| hit.rect)
+            }))
+        },
         ime_position: None,
         // CLI 是独立进程，拿不到窗口句柄；IME 定位只在常驻 GUI 里接线。
         host: None,
@@ -389,7 +442,22 @@ fn capture_overlay() -> Result<i32> {
 
     if save {
         // OUT-02：只落盘，不动剪贴板（「另存为」的语义）。
-        let path = crate::save::save_image(&image, &config).context("另存为失败")?;
+        let format = pinframe_core::export::encode_for_format(&config.output.format);
+        let options = SaveOptions {
+            default_name: crate::save::suggested_name(&config)?,
+            extension: format.to_owned(),
+            filter_name: tr(Key::SaveDialogFilter).to_owned(),
+        };
+        let Some(path) = WinFileDialog.save_file(&options)? else {
+            println!("已取消保存");
+            return Ok(0);
+        };
+        crate::save::save_image_to(&path, &image, &config).context("另存为失败")?;
+        if config.output.copy_path_after_save
+            && let Err(err) = backend.write_text(&path.display().to_string())
+        {
+            eprintln!("复制文件路径失败：{err}");
+        }
         println!(
             "已保存：{}（{}x{}，标注 {} 个，覆盖层用时 {} ms）",
             path.display(),

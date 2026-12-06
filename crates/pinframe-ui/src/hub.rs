@@ -83,10 +83,23 @@ pub struct Hub {
 
 impl Hub {
     fn open_overlay(&mut self, event_loop: &ActiveEventLoop, job: OverlayJob) {
-        if self.overlay.is_some() {
-            let _ = job
-                .reply
-                .send(Err(anyhow!("截图覆盖层已打开，忽略重复触发的热键")));
+        if let Some(overlay) = self.overlay.as_mut() {
+            if overlay.is_active() {
+                let _ = job
+                    .reply
+                    .send(Err(anyhow!("截图覆盖层已打开，忽略重复触发的热键")));
+                return;
+            }
+            match overlay.reactivate(job.frame, job.options) {
+                Ok(()) => {
+                    info!("覆盖层已打开（复用预创建窗口）");
+                    self.overlay_reply = Some(job.reply);
+                }
+                Err(err) => {
+                    warn!(%err, "复用覆盖层失败");
+                    let _ = job.reply.send(Err(err));
+                }
+            }
             return;
         }
         let mut overlay = match Overlay::new(job.frame, job.options) {
@@ -110,7 +123,7 @@ impl Hub {
     }
 
     fn finish_overlay(&mut self) {
-        let Some(mut overlay) = self.overlay.take() else {
+        let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
         let outcome = overlay.take_outcome();
@@ -118,6 +131,8 @@ impl Hub {
         if let Some(reply) = self.overlay_reply.take() {
             let _ = reply.send(Ok(outcome));
         }
+        // 释放冻结帧/纹理，但保留窗口与 GPU 管线给下一次热键（§9.1）。
+        overlay.deactivate();
         // 覆盖层关闭会改变前台窗口；同一个 Esc 可能被再次投递到贴图窗口。
         if let Some(pins) = self.pins.as_mut() {
             pins.suppress_escape_for(std::time::Duration::from_millis(250));
@@ -157,8 +172,14 @@ impl Hub {
 }
 
 impl ApplicationHandler<UiCommand> for Hub {
-    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         info!("UI 事件循环就绪（单循环 + 多窗口）");
+        if self.overlay.is_none() {
+            match Overlay::prewarm(event_loop) {
+                Ok(overlay) => self.overlay = Some(overlay),
+                Err(err) => warn!(%err, "覆盖层预创建失败，将在首次截图时现场创建"),
+            }
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: UiCommand) {

@@ -20,7 +20,17 @@ pub fn save_image(image: &RawImage, config: &crate::config::Config) -> Result<Pa
 
     let name = expand_filename(&config.output.filename_template, local_time()?);
     let path = unique_path(&dir, &name, format);
+    save_image_to(&path, image, config)?;
+    Ok(path)
+}
 
+/// 对话框选定路径后落盘；扩展名决定编码格式。
+pub fn save_image_to(path: &Path, image: &RawImage, config: &crate::config::Config) -> Result<()> {
+    let format = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(encode_for_format)
+        .unwrap_or_else(|| encode_for_format(&config.output.format));
     let bytes = if format == "jpg" {
         encode_jpeg(
             image.width,
@@ -35,8 +45,15 @@ pub fn save_image(image: &RawImage, config: &crate::config::Config) -> Result<Pa
 
     let tmp = path.with_extension(format!("{format}.tmp"));
     fs::write(&tmp, &bytes).with_context(|| format!("写入临时文件失败：{}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("替换目标文件失败：{}", path.display()))?;
-    Ok(path)
+    fs::rename(&tmp, path).with_context(|| format!("替换目标文件失败：{}", path.display()))?;
+    Ok(())
+}
+
+/// 另存为对话框的默认文件名（含扩展名）。
+pub fn suggested_name(config: &crate::config::Config) -> Result<String> {
+    let format = encode_for_format(&config.output.format);
+    let name = expand_filename(&config.output.filename_template, local_time()?);
+    Ok(format!("{name}.{format}"))
 }
 
 /// `save_dir` 为空 = 系统图片目录下的 `Pinframe`（§9.6）。
@@ -63,8 +80,12 @@ fn unique_path(dir: &Path, name: &str, format: &str) -> PathBuf {
             return candidate;
         }
     }
-    // 极端情况下宁可覆盖同一毫秒的最后一张，也不生成 1000 个探测调用。
-    first
+    // 极端情况下用毫秒时间戳兜底，绝不覆盖已有截图。
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or(0);
+    dir.join(format!("{name}_{stamp}.{format}"))
 }
 
 fn local_time() -> Result<CivilTime> {

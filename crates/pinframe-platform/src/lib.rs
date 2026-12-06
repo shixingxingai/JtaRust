@@ -274,11 +274,25 @@ pub trait ScreenCapture: Send + Sync {
     fn request_window(&self, id: WindowId, tx: CaptureSender) -> Result<()>;
 }
 
+/// 窗口级命中结果（CAP-05）。`rect` 是 DWM 扩展边框，不是 `GetWindowRect`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowHit {
+    pub id: WindowId,
+    pub rect: PhysicalRect,
+    pub title: Option<String>,
+}
+
 pub trait Pointer: Send + Sync {
     /// 当前光标位置，`ScreenSpace` 物理像素。
     fn cursor_position(&self) -> Result<PhysicalPoint>;
 
     fn monitor_at(&self, p: PhysicalPoint) -> Result<Option<MonitorInfo>>;
+
+    /// 窗口级选择的命中测试（CAP-05）；默认未实现，供非 Windows 平台降级。
+    fn window_at(&self, p: PhysicalPoint) -> Result<Option<WindowHit>> {
+        let _ = p;
+        Ok(None)
+    }
 }
 
 pub trait ClipboardImage: Send + Sync {
@@ -319,6 +333,18 @@ pub trait Autostart {
     fn enable(&self) -> Result<()>;
     fn disable(&self) -> Result<()>;
     fn is_enabled(&self) -> Result<bool>;
+}
+
+/// 原生文件保存对话框的入参（§7.3 `FileDialog`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveOptions {
+    pub default_name: String,
+    pub extension: String,
+    pub filter_name: String,
+}
+
+pub trait FileDialog: Send + Sync {
+    fn save_file(&self, options: &SaveOptions) -> Result<Option<std::path::PathBuf>>;
 }
 
 /// 托盘菜单项。`id` 与 `TrayAction` 的序号一致，action 由 app 层解释。

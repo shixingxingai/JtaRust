@@ -36,6 +36,16 @@ foreach ($target in $Targets) {
     $destination = Join-Path $dist "pinframe-$short.exe"
     Copy-Item -Force $source $destination
     $artifacts += $destination
+
+    # 便携版 zip：exe + 许可/隐私文件，解压即用（§10.3）。
+    $portable = Join-Path $dist "Pinframe-$Version-portable-$short.zip"
+    $portableFiles = @($destination)
+    foreach ($legal in @("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "PRIVACY.md")) {
+        $sourceLegal = Join-Path $root $legal
+        if (Test-Path $sourceLegal) { $portableFiles += $sourceLegal }
+    }
+    Compress-Archive -Path $portableFiles -DestinationPath $portable -Force
+    $artifacts += $portable
 }
 
 if (-not $NoSign) {
@@ -73,13 +83,34 @@ if (Test-Path $iscc) {
     Write-Warning "SKIP 安装包：找不到 Inno Setup 6（ISCC.exe）。"
 }
 
-& cargo cyclonedx --manifest-path (Join-Path $root "Cargo.toml") --all
-if ($LASTEXITCODE -eq 0) {
-    $sbom = Join-Path $root "bom.xml"
-    if (Test-Path $sbom) { Move-Item -Force $sbom (Join-Path $dist "bom.xml") }
+if (Get-Command cargo-cyclonedx -ErrorAction SilentlyContinue) {
+    & cargo cyclonedx --manifest-path (Join-Path $root "Cargo.toml") --all
+    if ($LASTEXITCODE -eq 0) {
+        $sbom = Join-Path $root "bom.xml"
+        if (Test-Path $sbom) { Move-Item -Force $sbom (Join-Path $dist "bom.xml") }
+    } else {
+        Write-Warning "SKIP SBOM：cargo cyclonedx 执行失败。"
+    }
 } else {
     Write-Warning "SKIP SBOM：cargo cyclonedx 不可用（cargo install cargo-cyclonedx）。"
 }
+
+# 第三方许可清单（§11.8）。cargo-about 可用时优先用它；否则用 cargo metadata
+# 生成「包名 + 版本 + SPDX」清单，至少让 Release 可审计。
+$licenseFile = Join-Path $dist "THIRD-PARTY-LICENSES.txt"
+if (Get-Command cargo-about -ErrorAction SilentlyContinue) {
+    & cargo about generate about.hbs --output-file $licenseFile
+    if ($LASTEXITCODE -ne 0) { Write-Warning "cargo about 生成失败，回退到 cargo metadata 清单。" }
+}
+if (-not (Test-Path $licenseFile) -or (Get-Item $licenseFile).Length -eq 0) {
+    $metadata = & cargo metadata --format-version 1 --manifest-path (Join-Path $root "Cargo.toml") | ConvertFrom-Json
+    $lines = foreach ($package in ($metadata.packages | Sort-Object name)) {
+        if ($package.name -like "pinframe-*") { continue }
+        "{0} {1} — {2}" -f $package.name, $package.version, ($package.license ?? "UNKNOWN")
+    }
+    Set-Content -Path $licenseFile -Value $lines -Encoding utf8
+}
+$artifacts += $licenseFile
 
 $sums = Join-Path $dist "SHA256SUMS.txt"
 $lines = foreach ($file in $artifacts) {
@@ -91,3 +122,5 @@ $lines = foreach ($file in $artifacts) {
 Set-Content -Path $sums -Value $lines -Encoding utf8
 Write-Host "完成：$dist"
 Get-Content $sums
+# 可选工具缺失（cyclonedx/about）不应让打包脚本以失败退出。
+exit 0

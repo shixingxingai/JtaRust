@@ -32,6 +32,16 @@ jobs:
       - name: License audit
         uses: EmbarkStudios/cargo-deny-action@v2
 
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Coverage gate
+        run: >
+          cargo llvm-cov
+          -p pinframe-core -p pinframe-platform
+          --lcov --output-path lcov.info
+          --fail-under-lines 70
+
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx --locked
 
@@ -59,6 +69,8 @@ jobs:
         with:
           files: |
             dist/*.exe
+            dist/*.zip
+            dist/THIRD-PARTY-LICENSES.txt
             dist/SHA256SUMS.txt
             dist/bom.xml
           generate_release_notes: true

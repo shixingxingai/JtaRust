@@ -10,12 +10,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pinframe_platform::{
-    Autostart, HotkeyId, HotkeyManager, KeyCode, KeyCombo, MenuItem, Notifier, PlatformError,
-    Result, SingleInstance, Tray,
+    Autostart, FileDialog, HotkeyId, HotkeyManager, KeyCode, KeyCombo, MenuItem, Notifier,
+    PlatformError, Result, SaveOptions, SingleInstance, Tray,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, POINT,
-    RECT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError, HANDLE, HINSTANCE, HWND,
+    LPARAM, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -30,7 +30,11 @@ use windows_sys::Win32::System::Registry::{
     RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, ReleaseMutex, SetProcessWorkingSetSize,
+    CreateMutexW, GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, ReleaseMutex, SetProcessWorkingSetSize,
+};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
@@ -39,10 +43,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-    RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_COMMAND, WM_CONTEXTMENU,
-    WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IDI_APPLICATION, LoadIconW,
+    MF_GRAYED, MF_STRING, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_COMMAND, WM_CONTEXTMENU, WM_HOTKEY,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const HOTKEY_TEMP_ID: u32 = 0x7FFF;
@@ -188,10 +193,41 @@ impl HotkeyManager for WinHotkeys {
         }
         let code = unsafe { GetLastError() };
         if code == 1409 {
-            Ok(Some(format!("{} 已被其他程序占用", combo_label(&combo))))
+            let owner = foreground_process_name().unwrap_or_else(|| "其他程序".to_owned());
+            Ok(Some(format!("{} 已被 {owner} 占用", combo_label(&combo))))
         } else {
             Ok(Some(format!("注册失败（Win32 错误码 {code}）")))
         }
+    }
+}
+
+/// 用前台窗口的进程名给出更可操作的冲突提示（SYS-01）。
+fn foreground_process_name() -> Option<String> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd == 0 {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process == 0 {
+            return None;
+        }
+        let mut buffer = [0u16; 1024];
+        let mut size = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size);
+        CloseHandle(process);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buffer[..size as usize]);
+        std::path::Path::new(&path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
     }
 }
 
@@ -320,6 +356,53 @@ impl Autostart for WinAutostart {
         };
         unsafe { RegCloseKey(key) };
         Ok(result == 0)
+    }
+}
+
+pub struct WinFileDialog;
+
+impl FileDialog for WinFileDialog {
+    fn save_file(&self, options: &SaveOptions) -> Result<Option<std::path::PathBuf>> {
+        let mut file_buffer = vec![0u16; 1024];
+        let default: Vec<u16> = options.default_name.encode_utf16().collect();
+        let copy_len = default.len().min(file_buffer.len().saturating_sub(1));
+        file_buffer[..copy_len].copy_from_slice(&default[..copy_len]);
+
+        let filter = format!(
+            "{}\0*.{}\0所有文件\0*.*\0\0",
+            options.filter_name, options.extension
+        )
+        .encode_utf16()
+        .collect::<Vec<_>>();
+        let extension = options
+            .extension
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+
+        let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        // 覆盖层是置顶窗口；不设 owner 时对话框可能被压在它后面。
+        dialog.hwndOwner = unsafe { GetForegroundWindow() };
+        dialog.lpstrFilter = filter.as_ptr();
+        dialog.nFilterIndex = 1;
+        dialog.lpstrFile = file_buffer.as_mut_ptr();
+        dialog.nMaxFile = file_buffer.len() as u32;
+        dialog.lpstrDefExt = extension.as_ptr();
+        dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+        let ok = unsafe { GetSaveFileNameW(&mut dialog) };
+        if ok == 0 {
+            // 用户取消或对话框失败；取消是正常路径，不弹错。
+            return Ok(None);
+        }
+        let length = file_buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(file_buffer.len());
+        Ok(Some(std::path::PathBuf::from(String::from_utf16_lossy(
+            &file_buffer[..length],
+        ))))
     }
 }
 
@@ -493,9 +576,14 @@ fn tray_thread(
                     let popup = windows_sys::Win32::UI::WindowsAndMessaging::CreatePopupMenu();
                     for item in menu.lock().unwrap_or_else(|p| p.into_inner()).iter() {
                         let label = wide(&item.label);
+                        let flags = if item.enabled {
+                            MF_STRING
+                        } else {
+                            MF_STRING | MF_GRAYED
+                        };
                         windows_sys::Win32::UI::WindowsAndMessaging::AppendMenuW(
                             popup,
-                            MF_STRING,
+                            flags,
                             item.id as usize,
                             label.as_ptr(),
                         );
@@ -585,7 +673,8 @@ impl SingleInstance for WinSingleInstance {
         let bytes = wide(&joined);
         let mut data = CopyDataStruct {
             dw_data: 1,
-            cb_data: (bytes.len() * 2) as u32,
+            // 不把结尾 NUL 算进 payload，否则对端会解析出 "--capture-full\0"。
+            cb_data: (bytes.len().saturating_sub(1) * 2) as u32,
             lp_data: bytes.as_ptr() as *const c_void,
         };
         let mut result = 0usize;
@@ -628,7 +717,18 @@ struct CopyDataStruct {
     lp_data: *const c_void,
 }
 
+type IpcSink = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+
+static IPC_SINK: std::sync::OnceLock<Mutex<Option<IpcSink>>> = std::sync::OnceLock::new();
+
+fn ipc_sink_slot() -> &'static Mutex<Option<IpcSink>> {
+    IPC_SINK.get_or_init(|| Mutex::new(None))
+}
+
 fn ipc_thread(sink: Arc<dyn Fn(Vec<String>) + Send + Sync>) {
+    if let Ok(mut guard) = ipc_sink_slot().lock() {
+        *guard = Some(sink);
+    }
     unsafe {
         let class = wide(SINGLE_CLASS);
         let window_class = WNDCLASSW {
@@ -668,15 +768,6 @@ fn ipc_thread(sink: Arc<dyn Fn(Vec<String>) + Send + Sync>) {
             pt: POINT { x: 0, y: 0 },
         };
         while GetMessageW(&mut message, 0, 0, 0) > 0 {
-            if message.message == WM_COPYDATA {
-                let data = &*(message.lParam as *const CopyDataStruct);
-                let units = std::slice::from_raw_parts(
-                    data.lp_data as *const u16,
-                    data.cb_data as usize / 2,
-                );
-                let joined = String::from_utf16_lossy(units);
-                sink(joined.split('\u{1f}').map(str::to_owned).collect());
-            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -690,6 +781,22 @@ unsafe extern "system" fn ipc_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LPARAM {
+    // WM_COPYDATA 由系统同步投递到窗口过程，不会进入 GetMessage 队列。
+    // 必须在 wndproc 里解析，否则第二实例的转发永远到不了 sink。
+    if message == WM_COPYDATA {
+        let data = unsafe { &*(lparam as *const CopyDataStruct) };
+        let units = unsafe {
+            std::slice::from_raw_parts(data.lp_data as *const u16, data.cb_data as usize / 2)
+        };
+        let joined = String::from_utf16_lossy(units);
+        let joined = joined.trim_end_matches('\0');
+        if let Ok(guard) = ipc_sink_slot().lock()
+            && let Some(sink) = guard.as_ref()
+        {
+            sink(joined.split('\u{1f}').map(str::to_owned).collect());
+        }
+        return 0;
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 

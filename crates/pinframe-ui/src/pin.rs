@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use egui::{Color32, FontId, Rect, TextureOptions, pos2, vec2};
 use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
+use pinframe_core::i18n::{Key as I18nKey, tr};
 use pinframe_platform::RawImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::application::ApplicationHandler;
@@ -148,6 +149,10 @@ pub struct PinPlacement {
     pub scale: f32,
     pub opacity: f32,
     pub rotation: Rotation,
+    /// 阴影强度 0–1（PIN-10）。
+    pub shadow: f32,
+    /// 所属显示器；恢复时优先按它保持相对偏移（§3.2-3）。
+    pub monitor_id: Option<u32>,
 }
 
 impl PinPlacement {
@@ -158,6 +163,8 @@ impl PinPlacement {
             scale: 1.0,
             opacity: 1.0,
             rotation: Rotation::Deg0,
+            shadow: 1.0,
+            monitor_id: None,
         }
     }
 }
@@ -169,6 +176,8 @@ pub struct PinImage {
     pub position: Option<PhysicalPoint>,
     /// 同一张图上次的位置/缩放/透明度/旋转（PIN-04）。
     pub placement: Option<PinPlacement>,
+    /// 新建贴图时所在显示器（用于首次持久化，§9.4）。
+    pub monitor_id: Option<u32>,
     /// 持久化键（图片内容哈希），由 app 计算。
     pub persist_key: Option<u64>,
 }
@@ -179,6 +188,7 @@ impl From<RawImage> for PinImage {
             image,
             position: None,
             placement: None,
+            monitor_id: None,
             persist_key: None,
         }
     }
@@ -311,6 +321,8 @@ impl PinApp {
                     scale: 1.0,
                     opacity: self.options.opacity,
                     rotation: Rotation::Deg0,
+                    shadow: if self.options.shadow { 1.0 } else { 0.0 },
+                    monitor_id: item.monitor_id,
                 }
             });
             let scale = placement.scale.clamp(0.1, 8.0);
@@ -366,7 +378,6 @@ impl PinApp {
                     continue;
                 }
             };
-            pin.apply_opacity();
             window.request_redraw();
             let id = window.id();
             self.by_window.insert(id, self.pins.len());
@@ -495,10 +506,11 @@ impl PinApp {
                 };
                 if pin.modifiers.control_key() {
                     pin.opacity = (pin.opacity + steps * 0.05).clamp(0.1, 1.0);
-                    pin.apply_opacity();
                     pin.mark_dirty();
                 } else if pin.modifiers.alt_key() {
-                    pin.shadow = steps > 0.0;
+                    // Alt+滚轮连续调整阴影强度（PIN-10），0 即关闭。
+                    pin.shadow_strength = (pin.shadow_strength + steps * 0.1).clamp(0.0, 1.0);
+                    pin.mark_dirty();
                     pin.window.request_redraw();
                 } else {
                     let step =
@@ -541,13 +553,11 @@ impl PinApp {
                         "[" => {
                             let pin = &mut self.pins[index];
                             pin.opacity = (pin.opacity - 0.05).clamp(0.1, 1.0);
-                            pin.apply_opacity();
                             pin.mark_dirty();
                         }
                         "]" => {
                             let pin = &mut self.pins[index];
                             pin.opacity = (pin.opacity + 0.05).clamp(0.1, 1.0);
-                            pin.apply_opacity();
                             pin.mark_dirty();
                         }
                         _ => {}
@@ -649,10 +659,11 @@ struct Pin {
     window: Arc<Window>,
     image: RawImage,
     rect: PhysicalRect,
+    monitor_id: Option<u32>,
     scale: f32,
     opacity: f32,
     rotation: Rotation,
-    shadow: bool,
+    shadow_strength: f32,
     click_through: bool,
     /// 穿透时鼠标进入左上热区后临时关闭穿透，离开窗口再恢复（PIN-08）。
     hotspot_armed: bool,
@@ -676,6 +687,11 @@ struct Pin {
     queue: wgpu::Queue,
     renderer: egui_wgpu::Renderer,
     texture: egui::TextureHandle,
+    /// 当前纹理是否使用最近邻放大（`scale > 1.0`，§9.4）。
+    texture_nearest: bool,
+    /// 连续 surface 失败次数；3 次后重建设备（§6.3）。
+    surface_lost: u32,
+    rebuild_pending: bool,
     host: Option<Arc<dyn PinWindowHost>>,
     copy: Option<ImageSink>,
     save: Option<ImageSink>,
@@ -776,10 +792,15 @@ impl Pin {
             window,
             image,
             rect,
+            monitor_id: placement.monitor_id,
             scale: placement.scale.clamp(0.1, 8.0),
             opacity: placement.opacity.clamp(0.1, 1.0),
             rotation: placement.rotation,
-            shadow: options.shadow,
+            shadow_strength: if options.shadow {
+                placement.shadow.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             click_through: false,
             hotspot_armed: false,
             hover: false,
@@ -799,15 +820,14 @@ impl Pin {
             queue,
             renderer,
             texture,
+            texture_nearest: placement.scale > 1.0,
+            surface_lost: 0,
+            rebuild_pending: false,
             host: options.host.clone(),
             copy: options.copy.clone(),
             save: options.save.clone(),
             font: options.font.clone(),
         })
-    }
-
-    fn apply_opacity(&self) {
-        let _ = self.opacity;
     }
 
     fn image_origin(&self) -> (i32, i32) {
@@ -826,6 +846,8 @@ impl Pin {
             scale: self.scale,
             opacity: self.opacity,
             rotation: self.rotation,
+            shadow: self.shadow_strength,
+            monitor_id: self.monitor_id,
         }
     }
 
@@ -916,7 +938,113 @@ impl Pin {
         response.consumed
     }
 
+    fn rebuild_gpu(&mut self) {
+        let Some(gpu) = overlay::recreate_gpu() else {
+            return;
+        };
+        let surface = match gpu.instance.create_surface(self.window.clone()) {
+            Ok(surface) => surface,
+            Err(err) => {
+                tracing::error!(key = self.key, %err, "贴图重建 surface 失败");
+                return;
+            }
+        };
+        let caps = surface.get_capabilities(&gpu.adapter);
+        let Some(format) = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|format| format.is_srgb())
+            .or_else(|| caps.formats.first().copied())
+        else {
+            return;
+        };
+        let alpha_mode = caps
+            .alpha_modes
+            .iter()
+            .copied()
+            .find(|mode| *mode == wgpu::CompositeAlphaMode::PreMultiplied)
+            .unwrap_or(caps.alpha_modes[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: self.rect.width,
+            height: self.rect.height,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 1,
+        };
+        surface.configure(&gpu.device, &config);
+
+        self.egui = egui::Context::default();
+        if let Some(font) = self.font.as_ref() {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "system-cjk".to_owned(),
+                Arc::new(egui::FontData::from_owned(font.to_vec())),
+            );
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .push("system-cjk".to_owned());
+            }
+            self.egui.set_fonts(fonts);
+        }
+        let max_side = gpu.device.limits().max_texture_dimension_2d;
+        let egui_state = egui_winit::State::new(
+            self.egui.clone(),
+            egui::ViewportId::ROOT,
+            self.window.as_ref(),
+            Some(self.window.scale_factor() as f32),
+            self.window.theme(),
+            Some(max_side as usize),
+        );
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(
+            [self.image.width as usize, self.image.height as usize],
+            &self.image.rgba,
+        );
+        let texture = self.egui.load_texture(
+            "pinframe-pin",
+            pixels,
+            TextureOptions {
+                magnification: if self.scale > 1.0 {
+                    egui::TextureFilter::Nearest
+                } else {
+                    egui::TextureFilter::Linear
+                },
+                minification: egui::TextureFilter::Linear,
+                ..Default::default()
+            },
+        );
+        self.renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
+        self.surface = surface;
+        self.config = config;
+        self.device = gpu.device;
+        self.queue = gpu.queue;
+        self.egui_state = egui_state;
+        self.texture = texture;
+        self.texture_nearest = self.scale > 1.0;
+        self.surface_lost = 0;
+        self.rebuild_pending = false;
+        tracing::warn!(key = self.key, "贴图 GPU 已重建");
+        self.window.request_redraw();
+    }
+
     fn render(&mut self) {
+        // §6.3：贴图渲染 panic 不能带走整个进程。
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_inner())).is_err() {
+            tracing::error!(key = self.key, "贴图渲染发生 panic，已拦截");
+        }
+    }
+
+    fn render_inner(&mut self) {
+        if self.rebuild_pending {
+            self.rebuild_gpu();
+            return;
+        }
         let raw_input = self.egui_state.take_egui_input(self.window.as_ref());
         let ctx = self.egui.clone();
         let output = ctx.run(raw_input, |ctx| self.paint(ctx));
@@ -942,8 +1070,25 @@ impl Pin {
             });
         self.renderer
             .update_buffers(&self.device, &self.queue, &mut encoder, &jobs, &screen);
-        let Ok(frame) = self.surface.get_current_texture() else {
-            return;
+        let frame = match self.surface.get_current_texture() {
+            Ok(frame) => {
+                self.surface_lost = 0;
+                frame
+            }
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface_lost = self.surface_lost.saturating_add(1);
+                if self.surface_lost >= 3 {
+                    self.rebuild_pending = true;
+                    self.window.request_redraw();
+                } else {
+                    self.surface.configure(&self.device, &self.config);
+                }
+                return;
+            }
+            Err(err) => {
+                tracing::debug!(key = self.key, %err, "贴图取 surface 失败");
+                return;
+            }
         };
         let view = frame
             .texture
@@ -969,7 +1114,34 @@ impl Pin {
         frame.present();
     }
 
+    /// 放大到 100% 以上用最近邻，缩小用线性；只在跨过阈值时重建纹理。
+    fn refresh_texture_filter(&mut self) {
+        let nearest = self.scale > 1.0;
+        if nearest == self.texture_nearest {
+            return;
+        }
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(
+            [self.image.width as usize, self.image.height as usize],
+            &self.image.rgba,
+        );
+        self.texture = self.egui.load_texture(
+            "pinframe-pin",
+            pixels,
+            TextureOptions {
+                magnification: if nearest {
+                    egui::TextureFilter::Nearest
+                } else {
+                    egui::TextureFilter::Linear
+                },
+                minification: egui::TextureFilter::Linear,
+                ..Default::default()
+            },
+        );
+        self.texture_nearest = nearest;
+    }
+
     fn paint(&mut self, ctx: &egui::Context) {
+        self.refresh_texture_filter();
         let ppp = ctx.pixels_per_point();
         let width = self.rect.width as f32 / ppp;
         let height = self.rect.height as f32 / ppp;
@@ -977,7 +1149,6 @@ impl Pin {
         let margin = SHADOW_MARGIN as f32 / ppp;
         let image = Rect::from_min_max(pos2(margin, margin), pos2(width - margin, height - margin));
         let opacity = self.opacity.clamp(0.1, 1.0);
-        let zh = self.font.is_some();
         let mut copy = false;
         let mut save = false;
         let mut close = false;
@@ -989,18 +1160,24 @@ impl Pin {
         // 交互层，egui-winit 因此在任何位置都会把鼠标按下标记为 consumed，贴图就拖不动了。
         let painter = ctx.layer_painter(egui::LayerId::background());
 
-        if self.shadow {
+        if self.shadow_strength > 0.0 {
             painter.rect_filled(
                 image.expand(3.0),
                 4.0,
-                Color32::from_rgba_premultiplied(0, 0, 0, (70.0 * opacity) as u8),
+                Color32::from_rgba_premultiplied(
+                    0,
+                    0,
+                    0,
+                    (70.0 * opacity * self.shadow_strength) as u8,
+                ),
             );
         }
         painter.image(
             self.texture.id(),
             image,
             self.rotation.uv(),
-            Color32::from_rgba_premultiplied(255, 255, 255, (255.0 * opacity) as u8),
+            // 未预乘白色 + alpha；egui 会转成预乘，避免 alpha 与 RGB 不一致导致发亮。
+            Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * opacity) as u8),
         );
         painter.rect_stroke(
             image,
@@ -1049,16 +1226,16 @@ impl Pin {
                         .inner_margin(egui::Margin::symmetric(4, 2))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if ui.button(if zh { "复制" } else { "Copy" }).clicked() {
+                                if ui.button(tr(I18nKey::PinCopy)).clicked() {
                                     copy = true;
                                 }
-                                if ui.button(if zh { "保存" } else { "Save" }).clicked() {
+                                if ui.button(tr(I18nKey::PinSave)).clicked() {
                                     save = true;
                                 }
-                                if ui.button(if zh { "穿透" } else { "Through" }).clicked() {
+                                if ui.button(tr(I18nKey::PinThrough)).clicked() {
                                     toggle_through = true;
                                 }
-                                if ui.button(if zh { "旋转" } else { "Rotate" }).clicked() {
+                                if ui.button(tr(I18nKey::PinRotate)).clicked() {
                                     rotate = true;
                                 }
                                 if ui.button("-").clicked() {
@@ -1067,7 +1244,7 @@ impl Pin {
                                 if ui.button("+").clicked() {
                                     delta_opacity += 0.05;
                                 }
-                                if ui.button(if zh { "关闭" } else { "Close" }).clicked() {
+                                if ui.button(tr(I18nKey::PinClose)).clicked() {
                                     close = true;
                                 }
                             });
@@ -1143,18 +1320,15 @@ pub(crate) fn gpu_for(
 }
 
 fn desktop_bounds(event_loop: &ActiveEventLoop) -> PhysicalRect {
-    let mut bounds = PhysicalRect::new(0, 0, 1920, 1080);
+    let mut bounds: Option<PhysicalRect> = None;
     for monitor in event_loop.available_monitors() {
         let position = monitor.position();
         let size = monitor.size();
         let rect = PhysicalRect::new(position.x, position.y, size.width, size.height);
-        bounds = if bounds == PhysicalRect::new(0, 0, 1920, 1080) {
-            rect
-        } else {
-            bounds.union(rect)
-        };
+        bounds = Some(bounds.map_or(rect, |current| current.union(rect)));
     }
-    bounds
+    // 没有显示器时给一个安全回退，正常路径不会走到这里。
+    bounds.unwrap_or_else(|| PhysicalRect::new(0, 0, 1920, 1080))
 }
 
 #[cfg(test)]
@@ -1206,6 +1380,8 @@ mod tests {
             scale: 1.5,
             opacity: 0.8,
             rotation: Rotation::Deg90,
+            shadow: 1.0,
+            monitor_id: None,
         };
         let (w, h) = display_size(&img, placement.scale, placement.rotation);
         assert_eq!((w, h), (75, 150));

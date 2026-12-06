@@ -77,6 +77,7 @@ windows-sys = { version = "0.52", features = [
     "Win32_Storage_FileSystem",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -120,6 +121,7 @@ codegen-units = 1
 strip = true
 panic = "unwind"
 incremental = false
+debug = false
 
 # CI 的 PR 检查用这个：继承 release 但用瘦 LTO 提速（规格书 §6.5 / §10.2）。
 # 体积与启动指标只认 release，不要拿 ci 的产物做基准。

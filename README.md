@@ -2,9 +2,11 @@
 
 以 Rust 为基础的截图 + 贴图工具。按 F1 框选、标注、复制；按 F3 把图片钉在屏幕上，可拖动、缩放、调透明度、鼠标穿透。
 
-> 当前处于 **M6（打包发布）**：捕获、标注、贴图、热键/托盘/设置、安装包脚本均已落地。
-> 预览/导出双路径黄金图、中文 IME、4K/双屏、签名与.Inno 安装包仍需在具备条件的环境验证，
-> 详见 [`docs/release.md`](docs/release.md) 与 [`docs/spec.md`](docs/spec.md) §14.1。
+> 当前处于 **v0.5（P0/P1 完成度修复）**：E/R 键位、Esc 层级、单实例 CLI、便携模式、
+> 剪贴板多格式读取、后端复用/覆盖层预创建/4K 分块、设备恢复、i18n key、文件对话框、
+> 贴图 monitor_id/阴影/滤镜均已落地，详见 [`docs/spec.md`](docs/spec.md) §18。
+> 4K/双屏/RDP/中文 IME 真人验证、签名、Inno 安装包、SBOM、arm64 与黄金图/criterion
+> 仍需在具备条件的环境补齐，见 [`docs/release.md`](docs/release.md)。
 
 ## 状态
 
@@ -123,6 +125,7 @@ docs/
 
 - 配置：`%APPDATA%\Pinframe\config.toml`（`config_version = 2`，老版本首次加载会自动补键）
 - 日志：`%LOCALAPPDATA%\Pinframe\logs\`（按天轮转，保留 7 天）
+- 便携模式：exe 同目录放 `portable.flag`，配置与日志改存 exe 目录；不写 `%APPDATA%`
 
 抓取后端可在配置里强制：`[capture] backend = "auto" | "wgc" | "gdi"`，阈值 `wgc_slow_threshold_ms = 90`。
 

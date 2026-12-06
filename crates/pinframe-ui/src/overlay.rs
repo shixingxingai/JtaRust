@@ -30,9 +30,12 @@ use pinframe_core::annotation::{
     push_recent_color, shape_from_drag, smooth_points, text_bounds,
 };
 use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
+use pinframe_core::i18n::{Key as I18nKey, tr};
 
 /// 色值复制回调：平台能力由 app 注入。
 pub type TextSink = Arc<dyn Fn(&str) + Send + Sync>;
+/// 窗口命中回调（ScreenSpace），用于 CAP-05 的悬停高亮。
+pub type WindowSink = Arc<dyn Fn(PhysicalPoint) -> Option<PhysicalRect> + Send + Sync>;
 /// IME 候选框定位回调（物理像素）。CLI 没有窗口句柄时用它兜底。
 pub type ImeSink = Arc<dyn Fn(i32, i32) + Send + Sync>;
 
@@ -47,7 +50,7 @@ pub trait OverlayWindowHost: Send + Sync {
 }
 
 /// 覆盖层可配置项。字体为空时用英文标签，不让中文变豆腐块。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct OverlayOptions {
     /// TrueType 字体字节（`pinframe-app` 从系统字体读取）。
     /// 用 `Arc` 是为了多帧共享一份 10 MB 的字体，不重复拷贝。
@@ -55,6 +58,12 @@ pub struct OverlayOptions {
     /// 标注默认样式（§9.6 `[annotate]`）。
     pub color: [u8; 3],
     pub width: u32,
+    /// 放大镜倍率（§9.6 `capture.magnifier_zoom`，默认 8）。
+    pub magnifier_zoom: u8,
+    /// 回车是否自动复制（§9.6 `capture.auto_copy_on_enter`）。
+    pub auto_copy_on_enter: bool,
+    /// 文字默认字号（§9.6 `annotate.font_size`）。
+    pub font_size: f32,
     /// 最近使用颜色（ANN-09），来自配置 `[annotate] recent_colors`。
     pub recent_colors: Vec<[u8; 3]>,
     /// 重复上次区域（CAP-07）：覆盖层打开时直接带出这个选区（`ScreenSpace`），
@@ -62,10 +71,31 @@ pub struct OverlayOptions {
     pub preselect: Option<PhysicalRect>,
     /// `C` 复制色值：平台能力由 app 注入，UI 不直接碰剪贴板。
     pub copy_text: Option<TextSink>,
+    /// 窗口级命中（CAP-05）：返回光标下窗口的 ScreenSpace 矩形。
+    pub window_at: Option<WindowSink>,
     /// IME 候选框定位（R1 的降级方案，§7.3 `WindowExt::set_ime_position`）。
     pub ime_position: Option<ImeSink>,
     /// 平台窗口钩子：绑定句柄 + 把 IME 候选框挪到文字图元旁（ANN-03）。
     pub host: Option<Arc<dyn OverlayWindowHost>>,
+}
+
+impl Default for OverlayOptions {
+    fn default() -> Self {
+        Self {
+            font: None,
+            color: [0, 0, 0],
+            width: 3,
+            magnifier_zoom: 8,
+            auto_copy_on_enter: true,
+            font_size: 18.0,
+            recent_colors: Vec::new(),
+            preselect: None,
+            copy_text: None,
+            window_at: None,
+            ime_position: None,
+            host: None,
+        }
+    }
 }
 
 impl OverlayOptions {
@@ -172,12 +202,15 @@ const TOOLBAR_MARGIN: i32 = 8;
 const TOOLBAR_ESTIMATE: (f32, f32) = (560.0, 112.0);
 /// 放大镜：光标周围 15×15 像素、8× 放大（§9.2 的 8×8 邻域放大 8× 的落地版）。
 const MAG_HALF: i32 = 7;
+#[cfg(test)]
 const MAG_SCALE: i32 = 8;
 const MAG_MARGIN: i32 = 16;
+#[cfg(test)]
 const MAG_SPAN: i32 = (MAG_HALF * 2 + 1) * MAG_SCALE;
 
 /// 进程级 GPU 上下文。适配器枚举实测 260~270 ms（DX12），绝不能落在热键路径上：
 /// GUI 启动时 `prewarm_gpu()`，第一次截图直接复用（§9.1 的预创建思路）。
+#[derive(Clone)]
 pub(crate) struct GpuContext {
     pub(crate) instance: wgpu::Instance,
     pub(crate) adapter: wgpu::Adapter,
@@ -185,42 +218,75 @@ pub(crate) struct GpuContext {
     pub(crate) queue: wgpu::Queue,
 }
 
-pub(crate) fn shared_gpu() -> Option<&'static GpuContext> {
-    static GPU: std::sync::OnceLock<Option<GpuContext>> = std::sync::OnceLock::new();
-    GPU.get_or_init(|| {
-        let started = std::time::Instant::now();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
-        // 这里没有 surface 可比对，先要一个高性能适配器；真正建 surface 时再校验格式。
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("pinframe-overlay"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
-        .ok()?;
-        tracing::debug!(
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "wgpu 设备预热完成"
-        );
-        Some(GpuContext {
-            instance,
-            adapter,
-            device,
-            queue,
-        })
+/// 冻结帧纹理的一块。三屏 4K 可能宽 11520，超过单张纹理上限时按列切开。
+struct FrameChunk {
+    handle: egui::TextureHandle,
+    offset_x: u32,
+    width: u32,
+    height: u32,
+}
+
+fn gpu_slot() -> &'static std::sync::Mutex<Option<GpuContext>> {
+    static GPU: std::sync::OnceLock<std::sync::Mutex<Option<GpuContext>>> =
+        std::sync::OnceLock::new();
+    GPU.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn create_gpu() -> Option<GpuContext> {
+    let started = std::time::Instant::now();
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..Default::default()
+    });
+    // 这里没有 surface 可比对，先要一个高性能适配器；真正建 surface 时再校验格式。
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))?;
+    // 用适配器实际支持的纹理上限，而不是 `Limits::default()` 的 8192：
+    // 三屏 4K 虚拟桌面宽 11520，默认限制会让冻结帧上传直接失败（§9.2）。
+    let limits = adapter.limits();
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("pinframe-overlay"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+        },
+        None,
+    ))
+    .ok()?;
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "wgpu 设备预热完成"
+    );
+    Some(GpuContext {
+        instance,
+        adapter,
+        device,
+        queue,
     })
-    .as_ref()
+}
+
+pub(crate) fn shared_gpu() -> Option<GpuContext> {
+    let mut guard = gpu_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = create_gpu();
+    }
+    guard.clone()
+}
+
+/// 设备丢失后重建进程级 GPU 上下文（§6.3，最多 3 次由调用方控制）。
+pub(crate) fn recreate_gpu() -> Option<GpuContext> {
+    let mut guard = gpu_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+    *guard = create_gpu();
+    guard.clone()
 }
 
 /// 后台预热 GPU（适配器 + 设备 ≈ 270 ms）。GUI 启动时调用；失败不影响功能，
@@ -279,9 +345,17 @@ impl Overlay {
             renderer: None,
             egui: egui::Context::default(),
             egui_state: None,
-            texture: None,
+            chunks: Vec::new(),
+            magnifier: None,
+            magnifier_cursor: None,
+            max_texture_side: 8192,
+            fonts_installed: false,
+            surface_lost: 0,
+            rebuild_pending: false,
+            active: false,
             cursor: (0, 0),
             selection: preselect,
+            hover_window: None,
             drag: None,
             armed_tool: None,
             doc: AnnotationDoc::new(),
@@ -344,9 +418,22 @@ pub(crate) struct Overlay {
     renderer: Option<egui_wgpu::Renderer>,
     egui: egui::Context,
     egui_state: Option<egui_winit::State>,
-    texture: Option<egui::TextureHandle>,
+    /// 冻结帧可能被切成多块（超纹理上限时）。
+    chunks: Vec<FrameChunk>,
+    /// 放大镜用 CPU 采样后的小纹理，避免跨块 UV 取样。
+    magnifier: Option<egui::TextureHandle>,
+    magnifier_cursor: Option<(i32, i32)>,
+    max_texture_side: u32,
+    fonts_installed: bool,
+    /// 连续 `SurfaceError::Lost/Outdated` 次数；达到 3 次重建 GPU（§6.3）。
+    surface_lost: u32,
+    rebuild_pending: bool,
+    /// 预创建后是否正在使用（窗口可见）。
+    active: bool,
     cursor: (i32, i32),
     selection: Option<PhysicalRect>,
+    /// 光标下窗口（FrameSpace），CAP-05 悬停高亮。
+    hover_window: Option<PhysicalRect>,
     drag: Option<Drag>,
     /// 当前挂载的标注工具；`None` 时保留 M2 的选区拖动行为。
     armed_tool: Option<Tool>,
@@ -394,7 +481,32 @@ impl Overlay {
 
     /// 创建覆盖层窗口并初始化 GPU。失败交给调用方转成托盘提示。
     pub(crate) fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        self.open_inner(event_loop, true)
+    }
+
+    /// 启动时预创建：窗口 + surface + 管线 + egui，但保持隐藏（§9.1）。
+    pub(crate) fn prewarm(event_loop: &ActiveEventLoop) -> Result<Self> {
+        let frame = FrozenFrame::new(1, 1, 0, 0, Arc::from(vec![0u8; 4].into_boxed_slice()));
+        let mut overlay = Self::new(frame, OverlayOptions::default())?;
+        overlay.open_inner(event_loop, false)?;
+        tracing::info!("覆盖层已预创建（隐藏）");
+        Ok(overlay)
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn open_inner(&mut self, event_loop: &ActiveEventLoop, visible: bool) -> Result<()> {
         if self.window.is_some() {
+            if visible {
+                if let Some(window) = self.window.as_ref() {
+                    window.set_visible(true);
+                    window.focus_window();
+                    window.request_redraw();
+                }
+                self.active = true;
+            }
             return Ok(());
         }
 
@@ -403,6 +515,7 @@ impl Overlay {
             .with_decorations(false)
             .with_resizable(false)
             .with_transparent(false)
+            .with_visible(visible)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_position(PhysicalPosition::new(
                 self.frame.origin_x,
@@ -417,9 +530,11 @@ impl Overlay {
         );
         window.set_cursor(CursorIcon::Crosshair);
         window.set_cursor_visible(true);
-        // 覆盖层需要键盘焦点才能收到 Esc/Enter、工具键和 IME；打开时主动置前，
-        // 关闭后系统会把焦点还给原来的前台窗口。
-        window.focus_window();
+        if visible {
+            // 覆盖层需要键盘焦点才能收到 Esc/Enter、工具键和 IME；打开时主动置前，
+            // 关闭后系统会把焦点还给原来的前台窗口。
+            window.focus_window();
+        }
         // IME 只在文字编辑期间开启：否则 Q/W/E… 这些工具快捷键会被输入法吃掉。
         window.set_ime_allowed(false);
         if let Some(host) = self.options.host.as_ref()
@@ -430,8 +545,106 @@ impl Overlay {
         }
         self.init_gpu(&window)?;
         self.window = Some(window.clone());
-        window.request_redraw();
+        self.active = visible;
+        if visible {
+            window.request_redraw();
+        }
         Ok(())
+    }
+
+    /// 复用预创建窗口进入一次截图。必须在 `open`/`prewarm` 之后调用。
+    pub(crate) fn reactivate(&mut self, frame: FrozenFrame, options: OverlayOptions) -> Result<()> {
+        let width = NonZeroU32::new(frame.width).context("冻结帧宽度为 0")?;
+        let height = NonZeroU32::new(frame.height).context("冻结帧高度为 0")?;
+        let autoselect = std::env::var("PINFRAME_OVERLAY_AUTOSELECT")
+            .ok()
+            .and_then(|spec| parse_autoselect(&spec, frame.bounds()));
+
+        self.frame = frame;
+        self.options = options;
+        self.size = (width, height);
+        self.autoselect = autoselect;
+        self.selection = self
+            .options
+            .preselect
+            .and_then(|rect| rect.intersection(self.frame.bounds()))
+            .filter(|rect| rect.width >= 2 && rect.height >= 2);
+        self.cursor = (0, 0);
+        self.hover_window = None;
+        self.drag = None;
+        self.armed_tool = None;
+        self.doc = AnnotationDoc::new();
+        self.doc_version = 0;
+        self.style = ShapeStyle::new(self.options.color, self.options.width.max(1));
+        self.recent = self.options.recent_colors.clone();
+        self.recent.truncate(RECENT_COLORS_MAX);
+        self.recent.retain(|color| *color != self.style.color);
+        self.draw = None;
+        self.text_editor = None;
+        self.ime_composing = false;
+        self.ime_preedit.clear();
+        self.text_editor_rect = None;
+        self.pending_text_commit = None;
+        self.last_ime_commit = None;
+        self.selected = None;
+        self.shape_drag = None;
+        self.shape_preview = None;
+        self.last_click = None;
+        self.outcome = None;
+        self.chunks.clear();
+        self.magnifier = None;
+        self.magnifier_cursor = None;
+        self.opened = std::time::Instant::now();
+        self.first_frame_logged = false;
+        if self.options.font.is_some() && !self.fonts_installed {
+            self.install_fonts();
+            self.fonts_installed = true;
+        }
+        if let Some(window) = self.window.clone() {
+            window.set_outer_position(PhysicalPosition::new(
+                self.frame.origin_x,
+                self.frame.origin_y,
+            ));
+            let _ = window.request_inner_size(PhysicalSize::new(width.get(), height.get()));
+            self.resize(width.get(), height.get());
+            window.set_visible(true);
+            window.focus_window();
+            window.set_ime_allowed(false);
+            window.request_redraw();
+        }
+        self.active = true;
+        Ok(())
+    }
+
+    /// 一次截图结束后释放冻结帧/纹理，但保留窗口与管线给下一次热键（§8.3）。
+    pub(crate) fn deactivate(&mut self) {
+        if let Some(window) = self.window.as_ref() {
+            window.set_visible(false);
+            let _ = window.request_inner_size(PhysicalSize::new(1, 1));
+        }
+        self.chunks.clear();
+        self.magnifier = None;
+        self.magnifier_cursor = None;
+        self.doc = AnnotationDoc::new();
+        self.selected = None;
+        self.selection = None;
+        self.hover_window = None;
+        self.drag = None;
+        self.draw = None;
+        self.text_editor = None;
+        self.outcome = None;
+        self.autoselect = None;
+        self.active = false;
+        self.frame = FrozenFrame::new(1, 1, 0, 0, Arc::from(vec![0u8; 4].into_boxed_slice()));
+        if let (Some(config), Some(surface), Some(device)) = (
+            self.config.as_mut(),
+            self.surface.as_ref(),
+            self.device.as_ref(),
+        ) {
+            config.width = 1;
+            config.height = 1;
+            surface.configure(device, config);
+        }
     }
 
     /// 处理一个窗口事件；返回 `true` 表示本次截图已有结局（`outcome` 非空）。
@@ -483,6 +696,25 @@ impl Overlay {
                     clamp(position.x.round() as i64, self.frame.width),
                     clamp(position.y.round() as i64, self.frame.height),
                 );
+                // CAP-05：没有选区/工具/拖拽时，跟随光标高亮窗口。
+                self.hover_window = if self.selection.is_none()
+                    && self.armed_tool.is_none()
+                    && self.drag.is_none()
+                    && self.text_editor.is_none()
+                {
+                    let screen_point = PhysicalPoint::new(
+                        self.frame.origin_x + self.cursor.0,
+                        self.frame.origin_y + self.cursor.1,
+                    );
+                    self.options
+                        .window_at
+                        .as_ref()
+                        .and_then(|callback| callback(screen_point))
+                        .and_then(|rect| rect.intersection(self.frame.bounds()))
+                        .map(|rect| rect.offset(-self.frame.origin_x, -self.frame.origin_y))
+                } else {
+                    None
+                };
                 if let Some(draw) = self.draw.as_mut() {
                     // 画笔/荧光笔采样去抖：距离不足 2px 不追加，避免折线抖动。
                     let last = draw.points.last().copied().unwrap_or(PhysicalPoint::ORIGIN);
@@ -635,6 +867,16 @@ impl Overlay {
                                     return self.outcome.is_some();
                                 }
                             }
+                        }
+                        // CAP-05：点中高亮窗口即选中它，后续可微调/Enter 提交。
+                        if self.selection.is_none()
+                            && self.armed_tool.is_none()
+                            && let Some(hover) = self.hover_window.take()
+                        {
+                            self.selection = Some(hover);
+                            self.selected = None;
+                            self.request_redraw();
+                            return self.outcome.is_some();
                         }
                         // 选区边框优先响应缩放：没有选中标注图元时，8 个控制点
                         // 直接调整截图大小，而不是重新拉一个选区。
@@ -828,13 +1070,8 @@ impl Overlay {
                 // 选中图元的键盘操作（ANN-08）：Delete 删除，方向键微调，Esc 先取消选中。
                 if let Some(id) = self.selected {
                     match &event.logical_key {
-                        Key::Named(NamedKey::Escape) if pressed => {
-                            self.selected = None;
-                            self.shape_drag = None;
-                            self.shape_preview = None;
-                            self.request_redraw();
-                            return self.outcome.is_some();
-                        }
+                        // 规格书 §4.4：Esc 是「整批丢弃标注」层级，不先走“取消选中”。
+                        // 选中态下的 Delete/Backspace 仍只删除当前图元。
                         Key::Named(NamedKey::Delete | NamedKey::Backspace) if pressed => {
                             self.doc.remove(id);
                             self.selected = None;
@@ -874,20 +1111,37 @@ impl Overlay {
 
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) if pressed => {
-                        if !self.doc.is_empty() {
-                            // §4.4：Esc 整批丢弃标注（一次），保留选区回到框选。
-                            self.doc.clear();
-                            self.selected = None;
-                            self.bump_doc_version();
-                            self.armed_tool = None;
-                            self.draw = None;
-                            self.request_redraw();
-                        } else {
-                            self.finish(Outcome::Cancelled);
+                        match esc_action(!self.doc.is_empty(), self.selection.is_some()) {
+                            EscAction::DiscardAnnotations => {
+                                // §4.4：Esc 整批丢弃标注（一次），保留选区、回到框选。
+                                self.doc.clear();
+                                self.selected = None;
+                                self.shape_drag = None;
+                                self.shape_preview = None;
+                                self.armed_tool = None;
+                                self.draw = None;
+                                self.bump_doc_version();
+                            }
+                            EscAction::DiscardSelection => {
+                                // §4.4：无图元时丢弃选区、回到框选；覆盖层保持打开。
+                                self.selection = None;
+                                self.selected = None;
+                                self.shape_drag = None;
+                                self.shape_preview = None;
+                                self.armed_tool = None;
+                                self.draw = None;
+                                self.request_redraw();
+                            }
+                            EscAction::CloseOverlay => self.finish(Outcome::Cancelled),
                         }
                     }
                     Key::Named(NamedKey::Enter) if pressed => {
-                        self.finish_with(self.selection_screen(), Outcome::Selected);
+                        if self.options.auto_copy_on_enter {
+                            self.finish_with(self.selection_screen(), Outcome::Selected);
+                        } else {
+                            // 关闭「回车自动复制」时，Enter 只确认选区，不写剪贴板。
+                            self.request_redraw();
+                        }
                     }
                     Key::Named(NamedKey::Space) => {
                         // 空格按住拖动整块选区（§5.6 / CAP-04）。
@@ -1030,6 +1284,26 @@ impl ApplicationHandler for Overlay {
 }
 
 impl Overlay {
+    /// 设备丢失后的重建入口。最多由 `surface_lost` 计数触发一次，
+    /// 重建失败会保持隐藏状态，下一次热键重新尝试。
+    fn rebuild_gpu(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        tracing::warn!("覆盖层连续取帧失败，重建 GPU 设备");
+        self.rebuild_pending = false;
+        self.surface_lost = 0;
+        self.chunks.clear();
+        self.magnifier = None;
+        self.magnifier_cursor = None;
+        let _ = recreate_gpu();
+        if let Err(err) = self.init_gpu(&window) {
+            tracing::error!(%err, "覆盖层 GPU 重建失败");
+            return;
+        }
+        window.request_redraw();
+    }
+
     fn init_gpu(&mut self, window: &Arc<Window>) -> Result<()> {
         let phase = std::time::Instant::now();
         // 预热过就直接复用；否则现场初始化（CLI 一次性进程会走这条）。
@@ -1056,11 +1330,12 @@ impl Overlay {
                         force_fallback_adapter: false,
                     }))
                     .context("找不到可用的 GPU 适配器")?;
+                let limits = adapter.limits();
                 let (device, queue) = pollster::block_on(adapter.request_device(
                     &wgpu::DeviceDescriptor {
                         label: Some("pinframe-overlay"),
                         required_features: wgpu::Features::empty(),
-                        required_limits: wgpu::Limits::default(),
+                        required_limits: limits,
                         memory_hints: wgpu::MemoryHints::MemoryUsage,
                     },
                     None,
@@ -1098,6 +1373,7 @@ impl Overlay {
         };
         surface.configure(&device, &config);
 
+        self.max_texture_side = device.limits().max_texture_dimension_2d;
         self.renderer = Some(egui_wgpu::Renderer::new(&device, format, None, 1, false));
         self.egui_state = Some(egui_winit::State::new(
             self.egui.clone(),
@@ -1105,7 +1381,7 @@ impl Overlay {
             window.as_ref(),
             Some(window.scale_factor() as f32),
             window.theme(),
-            Some(8192),
+            Some(self.max_texture_side as usize),
         ));
         self.surface = Some(surface);
         self.device = Some(device);
@@ -1125,7 +1401,7 @@ impl Overlay {
         Ok(())
     }
 
-    fn install_fonts(&self) {
+    fn install_fonts(&mut self) {
         let Some(font) = self.options.font.as_ref() else {
             return;
         };
@@ -1142,31 +1418,69 @@ impl Overlay {
                 .push("system-cjk".to_owned());
         }
         self.egui.set_fonts(fonts);
+        self.fonts_installed = true;
     }
 
     /// 必须在 `ctx.run()` 之后调用：`max_texture_side` 来自当帧 RawInput，
     /// 提前上传 2560×1440 纹理会被 egui 的默认值 2048 拒绝。
+    ///
+    /// 冻结帧宽度超过设备纹理上限时按列切块（三屏 4K = 11520 宽，§9.2）。
     fn upload_frame_texture(&mut self, ctx: &egui::Context) {
-        // WGC 的 BGRA 帧 alpha 通道为 0（桌面本身不透明）；egui 按未预乘 alpha
-        // 上传会把整张冻结帧变透明，只剩压暗层和工具条。这里统一补成 255。
-        let mut rgba = self.frame.rgba.to_vec();
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
+        let width = self.frame.width;
+        let height = self.frame.height;
+        let chunk_width = self.max_texture_side.max(1).min(width.max(1));
+        let stride = width as usize * 4;
+        self.chunks.clear();
+
+        let mut offset = 0u32;
+        while offset < width {
+            let chunk_w = chunk_width.min(width - offset);
+            let mut rgba = Vec::with_capacity(chunk_w as usize * height as usize * 4);
+            for row in 0..height as usize {
+                let start = row * stride + offset as usize * 4;
+                let end = start + chunk_w as usize * 4;
+                // 冻结帧长度在抓取侧已校验；这里仍用 get 防止异常帧越界。
+                let Some(slice) = self.frame.rgba.get(start..end) else {
+                    tracing::warn!("冻结帧切片越界，放弃上传");
+                    self.chunks.clear();
+                    return;
+                };
+                rgba.extend_from_slice(slice);
+            }
+            // WGC 的 BGRA 帧 alpha 可能为 0（桌面本身不透明）；统一补成 255，
+            // 否则 egui 会把整张冻结帧当透明纹理。
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [chunk_w as usize, height as usize],
+                &rgba,
+            );
+            let handle = ctx.load_texture(
+                format!("pinframe-frozen-{offset}"),
+                image,
+                TextureOptions {
+                    magnification: egui::TextureFilter::Nearest,
+                    minification: egui::TextureFilter::Linear,
+                    ..Default::default()
+                },
+            );
+            self.chunks.push(FrameChunk {
+                handle,
+                offset_x: offset,
+                width: chunk_w,
+                height,
+            });
+            offset += chunk_w;
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [self.frame.width as usize, self.frame.height as usize],
-            &rgba,
-        );
-        // 放大镜要最近的像素，不能插值；缩小时用线性避免摩尔纹。
-        self.texture = Some(ctx.load_texture(
-            "pinframe-frozen",
-            image,
-            TextureOptions {
-                magnification: egui::TextureFilter::Nearest,
-                minification: egui::TextureFilter::Linear,
-                ..Default::default()
-            },
-        ));
+        if width > chunk_width {
+            tracing::info!(
+                width,
+                chunk_width,
+                chunks = self.chunks.len(),
+                "冻结帧超过纹理上限，已分块上传"
+            );
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -1414,7 +1728,8 @@ impl Overlay {
             "提交文字图元"
         );
         let font = self.options.font.as_deref();
-        let size = text_bounds(font, &editor.value, 18.0);
+        let font_size = self.options.font_size.clamp(8.0, 96.0);
+        let size = text_bounds(font, &editor.value, font_size);
         let bounds = PhysicalRect::new(
             editor.origin.0,
             editor.origin.1,
@@ -1429,7 +1744,7 @@ impl Overlay {
                 let mut updated = existing.clone();
                 updated.kind = ShapeKind::Text {
                     content: editor.value,
-                    font_size: 18.0,
+                    font_size,
                 };
                 updated.bounds = bounds;
                 if self.doc.modify(id, updated) {
@@ -1441,7 +1756,7 @@ impl Overlay {
                     id: pinframe_core::annotation::ShapeId(0),
                     kind: ShapeKind::Text {
                         content: editor.value,
-                        font_size: 18.0,
+                        font_size,
                     },
                     style: self.style,
                     bounds,
@@ -1457,6 +1772,18 @@ impl Overlay {
     // ── 渲染 ─────────────────────────────────────────────────────────────
 
     fn render(&mut self) {
+        // §6.3：单次渲染失败不能让进程退出。渲染状态可能不完整，
+        // 下一帧会重新走上传/提交路径；这里只记录并吞掉 panic。
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_inner())).is_err() {
+            tracing::error!("覆盖层渲染发生 panic，已拦截");
+        }
+    }
+
+    fn render_inner(&mut self) {
+        if self.rebuild_pending {
+            self.rebuild_gpu();
+            return;
+        }
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -1502,9 +1829,19 @@ impl Overlay {
         renderer.update_buffers(device, queue, &mut encoder, &paint_jobs, &screen);
 
         let frame = match surface.get_current_texture() {
-            Ok(frame) => frame,
+            Ok(frame) => {
+                self.surface_lost = 0;
+                frame
+            }
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                if let Some(config) = self.config.as_ref() {
+                self.surface_lost = self.surface_lost.saturating_add(1);
+                if self.surface_lost >= 3 {
+                    // 连续失败通常意味着设备丢失；下一帧重建 GPU（§6.3）。
+                    self.rebuild_pending = true;
+                    if let Some(window) = self.window.as_ref() {
+                        window.request_redraw();
+                    }
+                } else if let Some(config) = self.config.as_ref() {
                     surface.configure(device, config);
                 }
                 return;
@@ -1570,7 +1907,7 @@ impl Overlay {
         } else if self.pending_text_commit.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
-        if self.texture.is_none() {
+        if self.chunks.is_empty() {
             self.upload_frame_texture(ctx);
         }
         let ppp = ctx.pixels_per_point();
@@ -1592,10 +1929,14 @@ impl Overlay {
         // 选区拖拽就会被 egui 抢走；工具条仍由独立的 Area 处理。
         let painter = ctx.layer_painter(egui::LayerId::background());
         {
-            if let Some(texture) = self.texture.as_ref() {
+            for chunk in &self.chunks {
+                let rect = Rect::from_min_size(
+                    pos2(chunk.offset_x as f32 / ppp, 0.0),
+                    vec2(chunk.width as f32 / ppp, chunk.height as f32 / ppp),
+                );
                 painter.image(
-                    texture.id(),
-                    screen,
+                    chunk.handle.id(),
+                    rect,
                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
@@ -1676,10 +2017,28 @@ impl Overlay {
                 paint_handles(&painter, shape.bounds, ppp);
             }
 
+            if self.selection.is_none()
+                && let Some(hover) = self.hover_window
+            {
+                let rect = Rect::from_min_max(
+                    pos2(hover.x as f32 / ppp, hover.y as f32 / ppp),
+                    pos2(
+                        (hover.x + hover.width as i32) as f32 / ppp,
+                        (hover.y + hover.height as i32) as f32 / ppp,
+                    ),
+                );
+                painter.rect_stroke(
+                    rect,
+                    0.0,
+                    egui::Stroke::new((2.0_f32 / ppp).max(1.0), ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
             self.paint_crosshair(&painter, ppp);
             // 文字工具下放大镜会挡住正在输入/刚提交的文字，直接不画。
             if self.armed_tool != Some(Tool::Text) && self.text_editor.is_none() {
-                self.paint_magnifier(&painter, ppp);
+                self.paint_magnifier(ctx, &painter, ppp);
             }
             if let Some(local) = selection {
                 self.paint_size_label(&painter, local, ppp);
@@ -1716,36 +2075,67 @@ impl Overlay {
         );
     }
 
-    fn paint_magnifier(&self, painter: &egui::Painter, ppp: f32) {
+    fn magnifier_scale(&self) -> i32 {
+        i32::from(self.options.magnifier_zoom.clamp(1, 16))
+    }
+
+    fn paint_magnifier(&mut self, ctx: &egui::Context, painter: &egui::Painter, ppp: f32) {
+        let scale = self.magnifier_scale();
+        let span = (MAG_HALF * 2 + 1) * scale;
         let Some(box_rect) = magnifier_box(
             self.cursor,
             (self.frame.width as i32, self.frame.height as i32),
+            span,
         ) else {
             return;
         };
-        let Some(texture) = self.texture.as_ref() else {
+
+        // CPU 取 15×15 邻域最近邻放大，再作为一张小纹理交给 egui。
+        // 这样跨分块边界也能取到正确像素，不依赖大纹理的 UV 采样。
+        if self.magnifier.is_none() || self.magnifier_cursor != Some(self.cursor) {
+            let mut data = Vec::with_capacity((span * span * 4) as usize);
+            for dy in 0..span {
+                for dx in 0..span {
+                    let sx = (self.cursor.0 - MAG_HALF + dx / scale)
+                        .clamp(0, self.frame.width as i32 - 1);
+                    let sy = (self.cursor.1 - MAG_HALF + dy / scale)
+                        .clamp(0, self.frame.height as i32 - 1);
+                    let index = (sy as usize * self.frame.width as usize + sx as usize) * 4;
+                    if let Some(pixel) = self.frame.rgba.get(index..index + 4) {
+                        data.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                    } else {
+                        data.extend_from_slice(&[0, 0, 0, 255]);
+                    }
+                }
+            }
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([span as usize, span as usize], &data);
+            let options = TextureOptions {
+                magnification: egui::TextureFilter::Nearest,
+                minification: egui::TextureFilter::Nearest,
+                ..Default::default()
+            };
+            match self.magnifier.as_mut() {
+                Some(handle) => handle.set(image, options),
+                None => {
+                    self.magnifier = Some(ctx.load_texture("pinframe-magnifier", image, options));
+                }
+            }
+            self.magnifier_cursor = Some(self.cursor);
+        }
+        let Some(texture) = self.magnifier.as_ref() else {
             return;
         };
-
-        let left = (self.cursor.0 - MAG_HALF).max(0) as f32;
-        let top = (self.cursor.1 - MAG_HALF).max(0) as f32;
-        let right = (self.cursor.0 + MAG_HALF + 1).min(self.frame.width as i32) as f32;
-        let bottom = (self.cursor.1 + MAG_HALF + 1).min(self.frame.height as i32) as f32;
-        let uv = Rect::from_min_max(
-            pos2(
-                left / self.frame.width as f32,
-                top / self.frame.height as f32,
-            ),
-            pos2(
-                right / self.frame.width as f32,
-                bottom / self.frame.height as f32,
-            ),
-        );
         let rect = Rect::from_min_size(
             pos2(box_rect.x as f32 / ppp, box_rect.y as f32 / ppp),
             vec2(box_rect.width as f32 / ppp, box_rect.height as f32 / ppp),
         );
-        painter.image(texture.id(), rect, uv, Color32::WHITE);
+        painter.image(
+            texture.id(),
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
 
         let border = (1.0 / ppp).max(0.5);
         painter.rect_stroke(
@@ -1755,8 +2145,8 @@ impl Overlay {
             egui::StrokeKind::Inside,
         );
         // 中心那一格用强调色，方便对准像素。
-        let cell = (MAG_SCALE as f32 / ppp).max(1.0);
-        let step = MAG_SCALE as f32 / ppp;
+        let cell = (scale as f32 / ppp).max(1.0);
+        let step = scale as f32 / ppp;
         let center = pos2(
             rect.min.x + MAG_HALF as f32 * step,
             rect.min.y + MAG_HALF as f32 * step,
@@ -1792,11 +2182,7 @@ impl Overlay {
         };
         let font = FontId::monospace(LABEL_FONT_SIZE);
         let text = if self.text_editor.is_some() {
-            if self.options.font.is_some() {
-                "Enter 完成 · 点空白处提交 · Esc 取消".to_owned()
-            } else {
-                "Enter or click outside · Esc cancels".to_owned()
-            }
+            tr(I18nKey::OverlayTextHint).to_owned()
         } else {
             format!(
                 "#{:02X}{:02X}{:02X}  {}, {}",
@@ -1859,7 +2245,6 @@ impl Overlay {
             sel.height,
         );
 
-        let zh = self.options.font.is_some();
         let doc = self.doc.clone();
         let armed = self.armed_tool;
         let style = self.style;
@@ -1868,6 +2253,7 @@ impl Overlay {
         let mut next_tool: Option<Option<Tool>> = None;
         let mut next_style: Option<ShapeStyle> = None;
         let mut next_recent: Option<[u8; 3]> = None;
+        let mut reset_step = false;
         let mut width = style.width;
 
         egui::Area::new(egui::Id::new("pinframe-toolbar"))
@@ -1879,7 +2265,7 @@ impl Overlay {
                     .inner_margin(egui::Margin::symmetric(6, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let select_label = if zh { "选择" } else { "Select" };
+                            let select_label = tr(I18nKey::OverlaySelect);
                             if ui.selectable_label(armed.is_none(), select_label).clicked() {
                                 next_tool = Some(None);
                             }
@@ -1897,7 +2283,7 @@ impl Overlay {
                                 let label = format!(
                                     "{} {}",
                                     tool.key().to_ascii_uppercase(),
-                                    if zh { tool.label_zh() } else { tool.label_en() }
+                                    tool.label_zh()
                                 );
                                 if ui.selectable_label(armed == Some(tool), label).clicked() {
                                     next_tool = Some(Some(tool));
@@ -1928,7 +2314,7 @@ impl Overlay {
                         });
                         ui.horizontal(|ui| {
                             if !recent.is_empty() {
-                                ui.label(if zh { "最近" } else { "Recent" });
+                                ui.label(tr(I18nKey::OverlayRecent));
                                 for color in recent.iter().copied() {
                                     let fill = Color32::from_rgb(color[0], color[1], color[2]);
                                     let (rect, response) = ui.allocate_exact_size(
@@ -1952,11 +2338,13 @@ impl Overlay {
                                 }
                                 ui.separator();
                             }
-                            ui.add(egui::Slider::new(&mut width, 1..=20).text(if zh {
-                                "线宽"
-                            } else {
-                                "Width"
-                            }));
+                            ui.add(
+                                egui::Slider::new(&mut width, 1..=20)
+                                    .text(tr(I18nKey::OverlayWidth)),
+                            );
+                            if ui.button(tr(I18nKey::OverlayResetStep)).clicked() {
+                                reset_step = true;
+                            }
                         });
                         ui.horizontal(|ui| {
                             let result = CaptureResult {
@@ -1965,45 +2353,29 @@ impl Overlay {
                                 style,
                             };
                             if ui
-                                .button(if zh { "复制" } else { "Copy" })
-                                .on_hover_text(if zh {
-                                    "复制到剪贴板（Enter / Ctrl+C）"
-                                } else {
-                                    "Copy (Enter / Ctrl+C)"
-                                })
+                                .button(tr(I18nKey::OverlayCopy))
+                                .on_hover_text(tr(I18nKey::OverlayCopyHint))
                                 .clicked()
                             {
                                 action = Some(Outcome::Selected(result.clone()));
                             }
                             if ui
-                                .button(if zh { "保存" } else { "Save" })
-                                .on_hover_text(if zh {
-                                    "另存为 PNG/JPG（Ctrl+S）"
-                                } else {
-                                    "Save as PNG/JPG (Ctrl+S)"
-                                })
+                                .button(tr(I18nKey::OverlaySave))
+                                .on_hover_text(tr(I18nKey::OverlaySaveHint))
                                 .clicked()
                             {
                                 action = Some(Outcome::Save(result.clone()));
                             }
                             if ui
-                                .button(if zh { "贴图" } else { "Pin" })
-                                .on_hover_text(if zh {
-                                    "贴到屏幕（Ctrl+T）"
-                                } else {
-                                    "Pin to screen (Ctrl+T)"
-                                })
+                                .button(tr(I18nKey::OverlayPin))
+                                .on_hover_text(tr(I18nKey::OverlayPinHint))
                                 .clicked()
                             {
                                 action = Some(Outcome::Pin(result));
                             }
                             if ui
-                                .button(if zh { "取消" } else { "Cancel" })
-                                .on_hover_text(if zh {
-                                    "取消（Esc）"
-                                } else {
-                                    "Cancel (Esc)"
-                                })
+                                .button(tr(I18nKey::OverlayCancel))
+                                .on_hover_text(tr(I18nKey::OverlayCancelHint))
                                 .clicked()
                             {
                                 action = Some(Outcome::Cancelled);
@@ -2012,6 +2384,10 @@ impl Overlay {
                     });
             });
 
+        if reset_step {
+            self.doc.reset_numbering();
+            self.request_redraw();
+        }
         if let Some(color) = next_recent {
             push_recent_color(&mut self.recent, color);
         }
@@ -2047,13 +2423,10 @@ impl Overlay {
         };
         let origin = pos2(editor.origin.0 as f32 / ppp, editor.origin.1 as f32 / ppp);
         let value = editor.value.clone();
+        let font_size = self.options.font_size.clamp(8.0, 96.0);
         let preedit = self.ime_preedit.clone();
         let display = format!("{value}{preedit}");
-        let placeholder = if self.options.font.is_some() {
-            "输入文字…"
-        } else {
-            "Type…"
-        };
+        let placeholder = tr(I18nKey::OverlayTextPlaceholder);
         if let Some(window) = self.window.as_ref() {
             // egui 没有 TextEdit 在焦点上时会把 IME 关掉；文字编辑期间保持开启，
             // 候选框和上屏文本才会继续送到这个窗口。
@@ -2079,9 +2452,11 @@ impl Overlay {
                         } else {
                             Color32::BLACK
                         };
-                        let galley =
-                            ui.painter()
-                                .layout_no_wrap(text, FontId::proportional(18.0), color);
+                        let galley = ui.painter().layout_no_wrap(
+                            text,
+                            FontId::proportional(font_size),
+                            color,
+                        );
                         let width = galley.size().x.max(60.0);
                         let (rect, _) = ui.allocate_exact_size(
                             vec2(width, galley.size().y.max(20.0)),
@@ -2277,6 +2652,25 @@ fn draw_selection(painter: &egui::Painter, rect: Rect, border: f32, ppp: f32) {
             egui::Stroke::new(1.0_f32, Color32::WHITE),
             egui::StrokeKind::Outside,
         );
+    }
+}
+
+/// Esc 的层级语义（规格书 §4.4）：先整批丢标注，再丢选区，最后退出覆盖层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscAction {
+    DiscardAnnotations,
+    DiscardSelection,
+    CloseOverlay,
+}
+
+/// 纯函数，便于单测；文字编辑态的 Esc 在编辑器分支里单独处理。
+fn esc_action(has_annotations: bool, has_selection: bool) -> EscAction {
+    if has_annotations {
+        EscAction::DiscardAnnotations
+    } else if has_selection {
+        EscAction::DiscardSelection
+    } else {
+        EscAction::CloseOverlay
     }
 }
 
@@ -2518,34 +2912,37 @@ fn label_position(
 }
 
 /// 放大镜盒子（物理像素）：光标右下 16px 起，贴边时翻到另一侧并夹回帧内。
-fn magnifier_box(cursor: (i32, i32), frame: (i32, i32)) -> Option<PhysicalRect> {
+fn magnifier_box(cursor: (i32, i32), frame: (i32, i32), span: i32) -> Option<PhysicalRect> {
     if cursor.0 < 0 || cursor.1 < 0 || cursor.0 >= frame.0 || cursor.1 >= frame.1 {
         return None;
     }
-    if frame.0 <= MAG_SPAN || frame.1 <= MAG_SPAN {
+    if frame.0 <= span || frame.1 <= span {
         return None;
     }
     let mut left = cursor.0 + MAG_MARGIN;
     let mut top = cursor.1 + MAG_MARGIN;
-    if left + MAG_SPAN > frame.0 {
-        left = cursor.0 - MAG_MARGIN - MAG_SPAN;
+    if left + span > frame.0 {
+        left = cursor.0 - MAG_MARGIN - span;
     }
-    if top + MAG_SPAN > frame.1 {
-        top = cursor.1 - MAG_MARGIN - MAG_SPAN;
+    if top + span > frame.1 {
+        top = cursor.1 - MAG_MARGIN - span;
     }
-    left = left.clamp(0, frame.0 - MAG_SPAN);
-    top = top.clamp(0, frame.1 - MAG_SPAN);
-    Some(PhysicalRect::new(
-        left,
-        top,
-        MAG_SPAN as u32,
-        MAG_SPAN as u32,
-    ))
+    left = left.clamp(0, frame.0 - span);
+    top = top.clamp(0, frame.1 - span);
+    Some(PhysicalRect::new(left, top, span as u32, span as u32))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esc_follows_spec_hierarchy() {
+        assert_eq!(esc_action(true, true), EscAction::DiscardAnnotations);
+        assert_eq!(esc_action(true, false), EscAction::DiscardAnnotations);
+        assert_eq!(esc_action(false, true), EscAction::DiscardSelection);
+        assert_eq!(esc_action(false, false), EscAction::CloseOverlay);
+    }
 
     #[test]
     fn drag_rect_normalises_and_clamps() {
@@ -2637,16 +3034,16 @@ mod tests {
     fn magnifier_flips_near_edges() {
         // 中心：盒子在光标右下 16px。
         assert_eq!(
-            magnifier_box((50, 50), (200, 200)),
+            magnifier_box((50, 50), (200, 200), MAG_SPAN),
             Some(PhysicalRect::new(66, 66, 120, 120))
         );
         // 右下角：翻到左上，且不越界。
         assert_eq!(
-            magnifier_box((195, 195), (200, 200)),
+            magnifier_box((195, 195), (200, 200), MAG_SPAN),
             Some(PhysicalRect::new(59, 59, 120, 120))
         );
         // 帧比放大镜还小：不画。
-        assert_eq!(magnifier_box((10, 10), (100, 100)), None);
+        assert_eq!(magnifier_box((10, 10), (100, 100), MAG_SPAN), None);
     }
 
     #[test]

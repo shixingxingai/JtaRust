@@ -10,8 +10,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const STRICT_CRATES: [&str; 2] = ["pinframe-core", "pinframe-ui"];
-const FORBIDDEN: [&str; 5] = ["windows::", "HWND", "VK_", "objc2", "%APPDATA%"];
+const STRICT_CRATES: [&str; 3] = ["pinframe-core", "pinframe-ui", "pinframe-platform"];
+const FORBIDDEN: [&str; 6] = [
+    "windows::",
+    "HWND",
+    "VK_",
+    "objc2",
+    "%APPDATA%",
+    "%LOCALAPPDATA%",
+];
 const CFG_CRATE_ALLOWLIST: [&str; 3] = ["pinframe-win", "pinframe-app", "pinframe-xtask"];
 
 /// `PRIVACY.md` 承诺"零网络"。这些依赖一旦出现在 `Cargo.lock`（直接或间接）就说明承诺已破。

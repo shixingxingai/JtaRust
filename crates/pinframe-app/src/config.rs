@@ -115,7 +115,18 @@ fn parsed_version(text: &str) -> u32 {
 }
 
 fn backup_path(path: &Path) -> PathBuf {
-    path.with_extension("toml.bak")
+    let first = path.with_extension("toml.bak");
+    if !first.exists() {
+        return first;
+    }
+    // 已经备份过：用递增后缀，绝不覆盖上一份损坏配置。
+    for index in 2..1000 {
+        let candidate = path.with_extension(format!("toml.bak-{index}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.with_extension("toml.bak-overflow")
 }
 
 fn tmp_path(path: &Path) -> PathBuf {

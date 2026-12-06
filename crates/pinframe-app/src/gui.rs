@@ -9,15 +9,18 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use pinframe_core::geom::PhysicalRect;
+use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
+use pinframe_core::i18n::{Key, tr};
 use pinframe_platform::{
-    Autostart, ClipboardImage, HotkeyId, HotkeyManager, KeyCombo, MenuItem, Notifier,
-    ScreenCapture, SingleInstance, Tray, WindowExt,
+    Autostart, ClipboardImage, FileDialog, HotkeyId, HotkeyManager, KeyCombo, MenuItem, Notifier,
+    Pointer, SaveOptions, ScreenCapture, SingleInstance, Tray, WindowExt,
 };
 use pinframe_ui::hub::{self, OverlayJob, PinJob, SettingsJob, UiCommand};
 use pinframe_ui::overlay::OverlayWindowHost;
 use pinframe_ui::pin::{PinPlacement, PinWindowHost, Rotation};
-use pinframe_win::{WinAutostart, WinBackend, WinHotkeys, WinSingleInstance, WinTray, WinWindow};
+use pinframe_win::{
+    WinAutostart, WinBackend, WinFileDialog, WinHotkeys, WinSingleInstance, WinTray, WinWindow,
+};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -40,6 +43,9 @@ static PINS_HIDDEN: OnceLock<Mutex<bool>> = OnceLock::new();
 static SINGLETON: OnceLock<WinSingleInstance> = OnceLock::new();
 static TRAY: OnceLock<Arc<WinTray>> = OnceLock::new();
 static CONFIG: OnceLock<RwLock<Config>> = OnceLock::new();
+/// 进程级平台后端：WGC worker / COM / D3D11 只创建一次（§8.3 / §9.1）。
+/// 设置里改抓屏后端时整体替换，下一次抓取重新预热。
+static BACKEND: OnceLock<Mutex<WinBackend>> = OnceLock::new();
 static REDUCER: OnceLock<Mutex<Reducer>> = OnceLock::new();
 static PIN_STORE: OnceLock<Mutex<PinStore>> = OnceLock::new();
 
@@ -54,6 +60,15 @@ struct StoredPlacement {
     opacity: f32,
     #[serde(default)]
     rotation: u16,
+    #[serde(default = "one")]
+    shadow: f32,
+    /// 所属显示器与相对该屏左上角的偏移（§3.2-3 / §9.4）。
+    #[serde(default)]
+    monitor_id: Option<u32>,
+    #[serde(default)]
+    offset_x: Option<i32>,
+    #[serde(default)]
+    offset_y: Option<i32>,
 }
 
 fn one() -> f32 {
@@ -68,6 +83,10 @@ impl From<PinPlacement> for StoredPlacement {
             scale: value.scale,
             opacity: value.opacity,
             rotation: value.rotation.degrees(),
+            shadow: value.shadow,
+            monitor_id: value.monitor_id,
+            offset_x: None,
+            offset_y: None,
         }
     }
 }
@@ -80,6 +99,8 @@ impl From<StoredPlacement> for PinPlacement {
             scale: value.scale.clamp(0.1, 8.0),
             opacity: value.opacity.clamp(0.1, 1.0),
             rotation: Rotation::from_degrees(value.rotation),
+            shadow: value.shadow.clamp(0.0, 1.0),
+            monitor_id: value.monitor_id,
         }
     }
 }
@@ -105,28 +126,55 @@ fn pin_store() -> &'static Mutex<PinStore> {
     })
 }
 
+fn monitor_at(point: pinframe_core::geom::PhysicalPoint) -> Option<pinframe_platform::MonitorInfo> {
+    pinframe_win::WinBackend::new()
+        .monitor_at(point)
+        .ok()
+        .flatten()
+}
+
+fn monitor_by_id(id: u32) -> Option<pinframe_platform::MonitorInfo> {
+    pinframe_win::WinBackend::new()
+        .monitors()
+        .ok()?
+        .into_iter()
+        .find(|monitor| monitor.id == id)
+}
+
 fn stored_placement(key: u64) -> Option<PinPlacement> {
     let store = pin_store()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    store
-        .placements
-        .get(&key.to_string())
-        .copied()
-        .map(PinPlacement::from)
+    let stored = *store.placements.get(&key.to_string())?;
+    let mut placement = PinPlacement::from(stored);
+    // 按 monitor_id 保持相对该屏左上角的偏移；屏不在时保留绝对坐标，
+    // 由 `create_pending` 再夹回当前虚拟桌面（§3.2-3 / §9.4）。
+    if let (Some(id), Some(offset_x), Some(offset_y)) =
+        (stored.monitor_id, stored.offset_x, stored.offset_y)
+        && let Some(monitor) = monitor_by_id(id)
+    {
+        placement.x = monitor.x + offset_x;
+        placement.y = monitor.y + offset_y;
+        placement.monitor_id = Some(id);
+    }
+    Some(placement)
 }
 
 fn save_placement(key: u64, placement: PinPlacement) {
     let Ok(path) = pin_store_path() else {
         return;
     };
+    let mut stored = StoredPlacement::from(placement);
+    if let Some(monitor) = monitor_at(PhysicalPoint::new(placement.x, placement.y)) {
+        stored.monitor_id = Some(monitor.id);
+        stored.offset_x = Some(placement.x - monitor.x);
+        stored.offset_y = Some(placement.y - monitor.y);
+    }
     let snapshot = {
         let mut store = pin_store()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        store
-            .placements
-            .insert(key.to_string(), StoredPlacement::from(placement));
+        store.placements.insert(key.to_string(), stored);
         // 只保留 128 条，避免文件无限增长；哈希表无序，淘汰的是任意一条旧键。
         if store.placements.len() > 128
             && let Some(oldest) = store.placements.keys().next().cloned()
@@ -160,10 +208,12 @@ fn image_fingerprint(image: &pinframe_platform::RawImage) -> u64 {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     };
-    mix(image.width as u8);
-    mix((image.width >> 8) as u8);
-    mix(image.height as u8);
-    mix((image.height >> 8) as u8);
+    for byte in image.width.to_le_bytes() {
+        mix(byte);
+    }
+    for byte in image.height.to_le_bytes() {
+        mix(byte);
+    }
     for byte in image.rgba.iter().step_by(64) {
         mix(*byte);
     }
@@ -205,6 +255,38 @@ fn replace_config(next: Config) {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
     }
+}
+
+/// 取进程级后端。第一次调用时按当前配置创建；之后的截图共享同一个 WGC worker。
+fn backend() -> WinBackend {
+    let lock = BACKEND.get_or_init(|| Mutex::new(backend_from_config(&config())));
+    lock.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// 抓屏配置变化后替换后端；旧 worker 会在最后一个 clone 释放后退出。
+fn replace_backend(next: &Config) {
+    let backend = backend_from_config(next);
+    if let Some(lock) = BACKEND.get() {
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = backend;
+    } else {
+        let _ = BACKEND.set(Mutex::new(backend));
+    }
+}
+
+/// 面向用户的错误文案：不要把 Win32 错误码原样弹给用户（§6.3）。
+fn user_text(detail: impl Into<String>) -> String {
+    let detail = detail.into();
+    if detail.contains("Win32 错误码") || detail.contains("0x") {
+        "系统调用失败。请重启 Pinframe；若仍失败，请更新显卡驱动后重试。".to_owned()
+    } else {
+        detail
+    }
+}
+
+fn user_message(err: &anyhow::Error) -> String {
+    user_text(format!("{err:#}"))
 }
 
 /// 托盘气泡。没有托盘（CLI 或早期启动失败）时只落日志。
@@ -290,6 +372,9 @@ impl OverlayWindowHost for AppOverlayHost {
         handle: raw_window_handle::RawWindowHandle,
     ) -> std::result::Result<(), String> {
         let window = WinWindow::attach(handle).map_err(|err| err.to_string())?;
+        // 覆盖层不进任务栏/Alt-Tab，并保持置顶（§9.2）。
+        window.set_skip_taskbar(true);
+        window.set_always_on_top(true);
         if let Ok(mut guard) = self.window.lock() {
             *guard = Some(window);
         }
@@ -395,8 +480,9 @@ pub fn run() -> Result<()> {
     );
     let _ = CONFIG.set(RwLock::new(loaded.clone()));
 
-    let backend = Arc::new(backend_from_config(&loaded));
+    let backend = backend_from_config(&loaded);
     backend.prewarm_async();
+    let _ = BACKEND.set(Mutex::new(backend));
     pinframe_ui::overlay::prewarm_gpu();
 
     if loaded.general.single_instance {
@@ -422,32 +508,32 @@ pub fn run() -> Result<()> {
     tray.set_menu(vec![
         MenuItem {
             id: ID_CAPTURE.0,
-            label: "截图".into(),
+            label: tr(Key::TrayCapture).into(),
             enabled: true,
         },
         MenuItem {
             id: ID_PIN.0,
-            label: "剪贴板贴图".into(),
+            label: tr(Key::TrayPinClipboard).into(),
             enabled: true,
         },
         MenuItem {
             id: ID_TOGGLE_PINS.0,
-            label: "隐藏/显示贴图".into(),
+            label: tr(Key::TrayTogglePins).into(),
             enabled: true,
         },
         MenuItem {
             id: 99,
-            label: "历史记录（v1.1）".into(),
+            label: tr(Key::TrayHistory).into(),
             enabled: false,
         },
         MenuItem {
             id: ID_SETTINGS.0,
-            label: "设置".into(),
+            label: tr(Key::TraySettings).into(),
             enabled: true,
         },
         MenuItem {
             id: ID_QUIT.0,
-            label: "退出".into(),
+            label: tr(Key::TrayExit).into(),
             enabled: true,
         },
     ])?;
@@ -460,7 +546,7 @@ pub fn run() -> Result<()> {
         let autostart = WinAutostart;
         if let Err(err) = autostart.enable() {
             warn!(%err, "设置开机自启失败");
-            notify("开机自启设置失败", &err.to_string());
+            notify(tr(Key::NotifyAutostartFailed), &user_text(err.to_string()));
         }
     }
 
@@ -537,11 +623,8 @@ fn install_hotkeys(
     }
     if report_failures && !failures.is_empty() {
         notify(
-            "全局热键未全部生效",
-            &format!(
-                "{}\n请在设置里改键，或先关闭占用该键的程序。",
-                failures.join("\n")
-            ),
+            tr(Key::NotifyHotkeyTitle),
+            &format!("{}\n{}", failures.join("\n"), tr(Key::NotifyHotkeyBody)),
         );
     }
     Ok(())
@@ -565,7 +648,7 @@ fn handle_action(id: HotkeyId) {
 fn request_capture(repeat: bool) {
     let (state, commands) = transition(AppEvent::Hotkey(HotkeyKind::Capture));
     if state != AppState::Selecting || !commands.contains(&Command::Capture) {
-        notify("正在截图", "请先完成或取消当前截图。");
+        notify(tr(Key::AppName), tr(Key::NotifyCaptureBusy));
         return;
     }
     spawn_capture(repeat);
@@ -574,7 +657,7 @@ fn request_capture(repeat: bool) {
 fn request_pin_from_clipboard() {
     let (state, commands) = transition(AppEvent::Hotkey(HotkeyKind::Pin));
     if state != AppState::Pinning || !commands.contains(&Command::CreatePin) {
-        notify("暂时不能贴图", "截图覆盖层打开时不允许创建贴图。");
+        notify(tr(Key::NotifyPinFailedTitle), tr(Key::NotifyCaptureBusy));
         return;
     }
     spawn_pin_from_clipboard();
@@ -638,10 +721,24 @@ fn spawn_capture(repeat: bool) {
     let _ = std::thread::Builder::new()
         .name("pinframe-capture".into())
         .spawn(move || {
-            if let Err(err) = capture_flow(repeat) {
-                warn!(%err, "截图流程失败");
-                notify("截图失败", &format!("{err:#}"));
-                transition(AppEvent::CaptureAborted);
+            // §6.3：单次截图失败/panic 不得退出常驻进程。
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture_flow(repeat)));
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(%err, "截图流程失败");
+                    notify(tr(Key::NotifyCaptureFailedTitle), &user_message(&err));
+                    transition(AppEvent::CaptureAborted);
+                }
+                Err(_) => {
+                    tracing::error!("截图线程发生 panic，已拦截");
+                    notify(
+                        tr(Key::NotifyCaptureFailedTitle),
+                        tr(Key::NotifyCaptureFailedBody),
+                    );
+                    transition(AppEvent::CaptureAborted);
+                }
             }
         });
 }
@@ -651,13 +748,16 @@ fn capture_flow(repeat: bool) -> Result<()> {
     let _cloak = CaptureCloak::begin();
     pinframe_ui::overlay::prewarm_gpu();
     let config = config();
-    let backend = backend_from_config(&config);
+    let backend = backend();
     let frame = capture_once(&backend)?;
     let font = pinframe_win::system_cjk_font();
     let mut options = pinframe_ui::overlay::OverlayOptions {
         font: font.clone(),
         color: parse_color(&config.annotate.default_color),
         width: u32::from(config.annotate.default_width).clamp(1, 20),
+        magnifier_zoom: config.capture.magnifier_zoom,
+        auto_copy_on_enter: config.capture.auto_copy_on_enter,
+        font_size: f32::from(config.annotate.font_size).clamp(8.0, 96.0),
         recent_colors: config
             .annotate
             .recent_colors
@@ -671,6 +771,12 @@ fn capture_flow(repeat: bool) -> Result<()> {
                 if let Err(err) = clipboard.write_text(text) {
                     warn!(%err, "复制色值失败");
                 }
+            }))
+        },
+        window_at: {
+            let pointer = backend.clone();
+            Some(Arc::new(move |point| {
+                pointer.window_at(point).ok().flatten().map(|hit| hit.rect)
             }))
         },
         ime_position: None,
@@ -715,7 +821,27 @@ fn capture_flow(repeat: bool) -> Result<()> {
             backend.write_image(&image).context("写入剪贴板失败")?;
         }
         CommitTarget::Save => {
-            let path = crate::save::save_image(&image, &config)?;
+            let format = pinframe_core::export::encode_for_format(&config.output.format);
+            let options = SaveOptions {
+                default_name: crate::save::suggested_name(&config)?,
+                extension: format.to_owned(),
+                filter_name: tr(Key::SaveDialogFilter).to_owned(),
+            };
+            let Some(path) = WinFileDialog.save_file(&options)? else {
+                notify(tr(Key::AppName), tr(Key::NotifySaveCancelled));
+                transition(AppEvent::CommitDone);
+                return Ok(());
+            };
+            if let Err(err) = crate::save::save_image_to(&path, &image, &config) {
+                notify(tr(Key::NotifyCaptureFailedTitle), &user_message(&err));
+                transition(AppEvent::CommitDone);
+                return Err(err);
+            }
+            if config.output.copy_path_after_save
+                && let Err(err) = backend.write_text(&path.display().to_string())
+            {
+                warn!(%err, "复制文件路径失败");
+            }
             info!(path = %path.display(), "已保存截图");
         }
         CommitTarget::Pin => create_pin(image),
@@ -744,7 +870,7 @@ fn show_overlay(
 fn request_fullscreen() {
     let (state, commands) = transition(AppEvent::Hotkey(HotkeyKind::Capture));
     if state != AppState::Selecting || !commands.contains(&Command::Capture) {
-        notify("正在截图", "请先完成或取消当前截图。");
+        notify(tr(Key::AppName), tr(Key::NotifyCaptureBusy));
         return;
     }
     spawn_fullscreen();
@@ -754,19 +880,30 @@ fn spawn_fullscreen() {
     let _ = std::thread::Builder::new()
         .name("pinframe-full".into())
         .spawn(move || {
-            let result = (|| -> Result<()> {
-                let _cloak = CaptureCloak::begin();
-                let backend = backend_from_config(&config());
-                let frame = capture_once(&backend)?;
-                let target = pinframe_win::cursor_monitor_bounds(&frame.monitors)
-                    .unwrap_or_else(|| frame.bounds());
-                let image = crop(&frame, target)?;
-                backend.write_image(&image).context("写入剪贴板失败")?;
-                Ok(())
-            })();
-            if let Err(err) = result {
-                warn!(%err, "全屏截图失败");
-                notify("全屏截图失败", &format!("{err:#}"));
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                    let _cloak = CaptureCloak::begin();
+                    let backend = backend();
+                    let frame = capture_once(&backend)?;
+                    let target = pinframe_win::cursor_monitor_bounds(&frame.monitors)
+                        .unwrap_or_else(|| frame.bounds());
+                    let image = crop(&frame, target)?;
+                    backend.write_image(&image).context("写入剪贴板失败")?;
+                    Ok(())
+                }));
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(%err, "全屏截图失败");
+                    notify(tr(Key::NotifyFullscreenFailedTitle), &user_message(&err));
+                }
+                Err(_) => {
+                    tracing::error!("全屏截图线程发生 panic，已拦截");
+                    notify(
+                        tr(Key::NotifyFullscreenFailedTitle),
+                        tr(Key::NotifyCaptureFailedBody),
+                    );
+                }
             }
             transition(AppEvent::CaptureFinished);
         });
@@ -776,17 +913,23 @@ fn spawn_pin_from_clipboard() {
     let _ = std::thread::Builder::new()
         .name("pinframe-pin".into())
         .spawn(move || {
-            let backend = backend_from_config(&config());
+            let backend = backend();
             match backend.read_image() {
                 Ok(Some(image)) => create_pin(image),
                 Ok(None) => {
                     warn!("剪贴板里没有图片，无法贴图");
-                    notify("无法贴图", "剪贴板里没有图片。");
+                    notify(
+                        tr(Key::NotifyPinFailedTitle),
+                        tr(Key::NotifyNoClipboardImage),
+                    );
                     transition(AppEvent::PinCreated(false));
                 }
                 Err(err) => {
                     warn!(%err, "读取剪贴板失败");
-                    notify("读取剪贴板失败", &err.to_string());
+                    notify(
+                        tr(Key::NotifyPinFailedTitle),
+                        tr(Key::NotifyReadClipboardFailed),
+                    );
                     transition(AppEvent::PinCreated(false));
                 }
             }
@@ -807,14 +950,20 @@ fn spawn_pin_file(path: &str) {
                 ) {
                     Some(image) => create_pin(image),
                     None => {
-                        notify("无法贴图", "图片解码结果长度不一致。");
+                        notify(
+                            tr(Key::NotifyPinFailedTitle),
+                            tr(Key::NotifyNoClipboardImage),
+                        );
                         transition(AppEvent::PinCreated(false));
                     }
                 }
             }
             Err(err) => {
                 warn!(%err, "读取图片失败");
-                notify("无法贴图", &format!("读取图片失败：{err}"));
+                notify(
+                    tr(Key::NotifyPinFailedTitle),
+                    &format!("{} {err}", tr(Key::NotifyReadClipboardFailed)),
+                );
                 transition(AppEvent::PinCreated(false));
             }
         });
@@ -835,20 +984,24 @@ fn create_pin(image: pinframe_platform::RawImage) {
         config.pin.max_total_megapixels,
     ) {
         warn!("贴图数量或总像素超出预算，已拒绝创建");
-        notify("无法贴图", "贴图数量或总像素超出预算。");
+        notify(tr(Key::NotifyPinFailedTitle), tr(Key::NotifyPinBudget));
         transition(AppEvent::PinCreated(false));
         return;
     }
     let cursor = pinframe_win::cursor_position();
+    let monitor_id = cursor
+        .and_then(|point| backend().monitor_at(point).ok().flatten())
+        .map(|monitor| monitor.id);
     let fingerprint = image_fingerprint(&image);
     let placement = stored_placement(fingerprint);
     let item = pinframe_ui::pin::PinImage {
         image: image.clone(),
         position: cursor.map(|point| pinframe_core::geom::PhysicalPoint::new(point.x, point.y)),
         placement,
+        monitor_id,
         persist_key: Some(fingerprint),
     };
-    let clipboard = pinframe_win::clipboard_writer();
+    let clipboard = backend();
     let options = pinframe_ui::pin::PinOptions {
         font: pinframe_win::system_cjk_font(),
         opacity: config.pin.default_opacity,
@@ -873,7 +1026,7 @@ fn create_pin(image: pinframe_platform::RawImage) {
     let ok = dispatched.is_ok();
     if let Err(err) = dispatched {
         warn!(%err, "投递贴图任务失败");
-        notify("无法贴图", &err.to_string());
+        notify(tr(Key::NotifyPinFailedTitle), &user_text(err.to_string()));
     }
     transition(AppEvent::PinCreated(ok));
 }
@@ -911,7 +1064,10 @@ fn spawn_settings() {
         Ok(path) => path,
         Err(err) => {
             warn!(%err, "无法解析配置路径");
-            notify("无法打开设置", "配置路径不可用。");
+            notify(
+                tr(Key::NotifyOpenSettingsFailed),
+                tr(Key::NotifyOpenSettingsFailed),
+            );
             return;
         }
     };
@@ -945,7 +1101,7 @@ fn spawn_settings() {
         };
         if let Err(err) = autostart {
             warn!(%err, "设置开机自启失败");
-            notify("开机自启设置失败", &err.to_string());
+            notify(tr(Key::NotifyAutostartFailed), &user_text(err.to_string()));
             updated.general.start_with_windows = WinAutostart.is_enabled().unwrap_or(false);
         } else {
             updated.general.start_with_windows = next.start_with_windows;
@@ -961,13 +1117,20 @@ fn spawn_settings() {
         updated.history.max_items = next.history_max_items.clamp(1, 200);
         if let Err(err) = updated.save(&config_path) {
             warn!(%err, "保存设置失败");
-            notify("保存设置失败", &err.to_string());
+            notify(
+                tr(Key::NotifySaveSettingsFailed),
+                &user_text(err.to_string()),
+            );
             return;
         }
         replace_config(updated.clone());
+        replace_backend(&updated);
         if let Err(err) = install_hotkeys(&updated, sink.clone(), true) {
             warn!(%err, "重新注册热键失败");
-            notify("热键未生效", &err.to_string());
+            notify(
+                tr(Key::NotifyHotkeyApplyFailed),
+                &user_text(err.to_string()),
+            );
         } else {
             info!("设置已保存并热生效");
         }
@@ -979,7 +1142,10 @@ fn spawn_settings() {
     };
     if let Err(err) = hub::dispatch(UiCommand::Settings(Box::new(SettingsJob { options }))) {
         warn!(%err, "投递设置窗口失败");
-        notify("无法打开设置", &err.to_string());
+        notify(
+            tr(Key::NotifyOpenSettingsFailed),
+            &user_text(err.to_string()),
+        );
     }
 }
 

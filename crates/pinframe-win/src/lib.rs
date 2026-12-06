@@ -15,7 +15,8 @@ mod wgc;
 pub mod window;
 
 pub use system::{
-    WinAutostart, WinHotkeys, WinSingleInstance, WinTray, attach_console, trim_working_set,
+    WinAutostart, WinFileDialog, WinHotkeys, WinSingleInstance, WinTray, attach_console,
+    trim_working_set,
 };
 pub use window::WinWindow;
 
@@ -30,22 +31,30 @@ use pinframe_platform::{
     ScreenCapture, WindowId,
 };
 use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, LPARAM, POINT, RECT, TRUE};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BITMAPV5HEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BITMAPV5HEADER, BitBlt, CAPTUREBLT,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC, HGDIOBJ,
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint,
+};
 
 /// `MONITORINFOF_PRIMARY`。windows-sys 0.52 没导出这个常量，按月 SDK 的定义手写。
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -53,6 +62,8 @@ const MONITORINFOF_PRIMARY: u32 = 1;
 /// `CF_DIBV5`（wingdi.h 里固定为 17）。单独开 `Win32_System_Ole` feature 只为拿一个
 /// u16 常量不值得，这里直接写值。
 const CF_DIBV5: u32 = 17;
+/// `CF_DIB`（wingdi.h 固定为 8）。
+const CF_DIB: u32 = 8;
 
 /// 剪贴板 PNG 的格式名。Chrome / QQ / Firefox 都按这个名字取图（§9.5）。
 const PNG_FORMAT_NAME: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
@@ -434,11 +445,72 @@ impl Pointer for WinBackend {
         }
         Ok(unsafe { monitor_info(handle) })
     }
+
+    fn window_at(&self, p: PhysicalPoint) -> Result<Option<pinframe_platform::WindowHit>> {
+        unsafe {
+            let point = POINT { x: p.x, y: p.y };
+            let under = WindowFromPoint(point);
+            if under == 0 {
+                return Ok(None);
+            }
+            let root = GetAncestor(under, GA_ROOT);
+            let hwnd = if root == 0 { under } else { root };
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            // 排除自身窗口（覆盖层、贴图、设置），避免点到自己。
+            if pid == GetCurrentProcessId() {
+                return Ok(None);
+            }
+            // DWM 扩展边框才是用户看到的窗口边缘（CAP-05）。
+            let mut rect: RECT = std::mem::zeroed();
+            let mut size = std::mem::size_of::<RECT>() as u32;
+            let dwm_ok = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                &mut rect as *mut RECT as *mut std::ffi::c_void,
+                size,
+            ) == 0;
+            if !dwm_ok && GetWindowRect(hwnd, &mut rect) == 0 {
+                return Err(PlatformError::win32("读取窗口矩形", GetLastError()));
+            }
+            let mut title = [0u16; 256];
+            let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            size = length.max(0) as u32;
+            Ok(Some(pinframe_platform::WindowHit {
+                id: WindowId(hwnd as usize as u64),
+                rect: PhysicalRect::new(
+                    rect.left,
+                    rect.top,
+                    (rect.right - rect.left).max(0) as u32,
+                    (rect.bottom - rect.top).max(0) as u32,
+                ),
+                title: (length > 0).then(|| String::from_utf16_lossy(&title[..size as usize])),
+            }))
+        }
+    }
 }
 
 impl ClipboardImage for WinBackend {
     fn read_image(&self) -> Result<Option<RawImage>> {
-        read_dibv5()
+        // §9.5 的读取顺序：PNG → CF_DIBV5 → CF_DIB → CF_BITMAP。
+        // 某个格式存在但损坏时继续尝试下一个，最后才把错误抛给上层。
+        let mut last_error = None;
+        for result in [
+            read_png_clipboard(),
+            read_dib_clipboard(CF_DIBV5),
+            read_dib_clipboard(CF_DIB),
+            read_bitmap_clipboard(),
+        ] {
+            match result {
+                Ok(Some(image)) => return Ok(Some(image)),
+                Ok(None) => {}
+                Err(err) => last_error = Some(err),
+            }
+        }
+        match last_error {
+            Some(err) => Err(err),
+            None => Ok(None),
+        }
     }
 
     fn write_image(&self, image: &RawImage) -> Result<()> {
@@ -779,79 +851,241 @@ fn open_clipboard_retry() -> Result<()> {
     )))
 }
 
-/// 读 `CF_DIBV5`（也接受 `CF_DIB` 的 32 位 DIB）→ `RawImage`。
-///
-/// 只支持 32 位：截图与绝大多数截图工具的产物都是 32 位，低位深转换留给 M4 真需要时再做。
-fn read_dibv5() -> Result<Option<RawImage>> {
+/// 读剪贴板里的 `PNG` 格式（Chrome / QQ / Firefox 常只提供这一种）。
+fn read_png_clipboard() -> Result<Option<RawImage>> {
+    let format = png_clipboard_format();
+    if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
+        return Ok(None);
+    }
     unsafe {
-        if IsClipboardFormatAvailable(CF_DIBV5) == 0 {
+        open_clipboard_retry()?;
+        let handle = GetClipboardData(format);
+        if handle == 0 {
+            CloseClipboard();
+            return Err(PlatformError::win32("读取剪贴板 PNG", GetLastError()));
+        }
+        let len = GlobalSize(handle as *mut std::ffi::c_void);
+        let locked = GlobalLock(handle as *mut std::ffi::c_void) as *const u8;
+        if locked.is_null() || len == 0 {
+            CloseClipboard();
+            return Err(PlatformError::Os("剪贴板 PNG 数据为空或无法锁定".into()));
+        }
+        let bytes = std::slice::from_raw_parts(locked, len).to_vec();
+        GlobalUnlock(handle as *mut std::ffi::c_void);
+        CloseClipboard();
+        decode_png(&bytes).map(Some)
+    }
+}
+
+fn decode_png(bytes: &[u8]) -> Result<RawImage> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| PlatformError::Os(format!("PNG 头解析失败：{err}")))?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| PlatformError::Os("PNG 尺寸超出解码上限".into()))?;
+    let mut buffer = vec![0u8; size];
+    let info = reader
+        .next_frame(&mut buffer)
+        .map_err(|err| PlatformError::Os(format!("PNG 解码失败：{err}")))?;
+    let width = info.width;
+    let height = info.height;
+    let channels = match info.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => {
+            return Err(PlatformError::NotImplemented("索引色 PNG 剪贴板"));
+        }
+    };
+    let bytes_per_sample = match info.bit_depth {
+        png::BitDepth::Eight => 1,
+        png::BitDepth::Sixteen => 2,
+        _ => {
+            return Err(PlatformError::NotImplemented("不支持的 PNG 位深"));
+        }
+    };
+    let pixel_bytes = channels * bytes_per_sample;
+    let expected = width as usize * height as usize * pixel_bytes;
+    if buffer.len() < expected {
+        return Err(PlatformError::Os("PNG 解码结果长度不一致".into()));
+    }
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for pixel in buffer[..expected].chunks(pixel_bytes) {
+        let sample = |index: usize| -> u8 {
+            let offset = index * bytes_per_sample;
+            pixel[offset]
+        };
+        let (r, g, b, a) = match channels {
+            1 => (sample(0), sample(0), sample(0), 255),
+            2 => (sample(0), sample(0), sample(0), sample(1)),
+            3 => (sample(0), sample(1), sample(2), 255),
+            _ => (sample(0), sample(1), sample(2), sample(3)),
+        };
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+    RawImage::from_rgba(width, height, rgba)
+        .ok_or_else(|| PlatformError::Os("PNG 转 RGBA 后长度不一致".into()))
+}
+
+/// 读 `CF_DIBV5` / `CF_DIB` → `RawImage`。支持 24/32 位、bottom-up/top-down。
+fn read_dib_clipboard(format: u32) -> Result<Option<RawImage>> {
+    unsafe {
+        if IsClipboardFormatAvailable(format) == 0 {
             return Ok(None);
         }
-
         open_clipboard_retry()?;
-
-        let handle = GetClipboardData(CF_DIBV5);
+        let handle = GetClipboardData(format);
         if handle == 0 {
             CloseClipboard();
             return Err(PlatformError::win32("读取剪贴板 DIB", GetLastError()));
         }
-
+        let len = GlobalSize(handle as *mut std::ffi::c_void);
         let locked = GlobalLock(handle as *mut std::ffi::c_void) as *const u8;
-        if locked.is_null() {
+        if locked.is_null() || len < 40 {
             CloseClipboard();
-            return Err(PlatformError::win32("锁定剪贴板数据", GetLastError()));
+            return Err(PlatformError::Os("剪贴板 DIB 数据为空".into()));
         }
-
-        let result = parse_dib(locked);
+        let bytes = std::slice::from_raw_parts(locked, len);
+        let result = parse_dib(bytes);
         GlobalUnlock(handle as *mut std::ffi::c_void);
         CloseClipboard();
         result
     }
 }
 
-/// 解析 clipboard 里那块 DIB。`header` 指向头部，格式见 BITMAPINFOHEADER / V5HEADER 前 40 字节。
-unsafe fn parse_dib(header: *const u8) -> Result<Option<RawImage>> {
-    let read_u32 = |offset: usize| unsafe {
-        let mut bytes = [0u8; 4];
-        std::ptr::copy_nonoverlapping(header.add(offset), bytes.as_mut_ptr(), 4);
-        u32::from_ne_bytes(bytes)
-    };
+/// 解析 clipboard 里那块 DIB。`bytes` 是完整数据（含头），所有偏移都做边界检查。
+fn parse_dib(bytes: &[u8]) -> Result<Option<RawImage>> {
+    fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+        let slice = bytes.get(offset..offset + 4)?;
+        Some(u32::from_ne_bytes(slice.try_into().ok()?))
+    }
+    fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+        let slice = bytes.get(offset..offset + 2)?;
+        Some(u16::from_ne_bytes(slice.try_into().ok()?))
+    }
 
-    let header_size = read_u32(0) as usize;
-    let width = read_u32(4) as i32;
-    let height = read_u32(8) as i32;
-    // offset 12 是 biPlanes(u16) + biBitCount(u16) 打包在一个 u32 里。
-    let bit_count = (read_u32(12) >> 16) as u16;
-    if width <= 0 || height == 0 || (header_size != 40 && header_size != 124) {
+    let header_size =
+        read_u32(bytes, 0).ok_or_else(|| PlatformError::Os("DIB 头被截断".into()))? as usize;
+    let width = read_u32(bytes, 4).unwrap_or(0) as i32;
+    let height = read_u32(bytes, 8).unwrap_or(0) as i32;
+    let planes = read_u16(bytes, 12).unwrap_or(0);
+    let bit_count = read_u16(bytes, 14).unwrap_or(0);
+    let compression = read_u32(bytes, 16).unwrap_or(0);
+    if header_size < 40
+        || header_size > bytes.len()
+        || width <= 0
+        || height == 0
+        || planes != 1
+        || !matches!(bit_count, 24 | 32)
+        || !matches!(compression, 0 | 3)
+    {
         return Err(PlatformError::Os(format!(
-            "无法解析剪贴板 DIB（header={header_size} width={width} height={height}）"
+            "无法解析剪贴板 DIB（header={header_size} width={width} height={height} bits={bit_count} compression={compression}）"
         )));
     }
-    if bit_count != 32 {
-        return Err(PlatformError::NotImplemented("非 32 位剪贴板图片"));
+    if bit_count == 24 && compression != 0 {
+        return Err(PlatformError::NotImplemented("24 位压缩 DIB"));
     }
 
     let width = width as usize;
     let height_abs = height.unsigned_abs() as usize;
-    let stride = width * 4;
+    let stride = (width * bit_count as usize).div_ceil(32) * 4;
     let total = stride
         .checked_mul(height_abs)
         .ok_or_else(|| PlatformError::Os("剪贴板图片尺寸溢出".into()))?;
+    let pixels = bytes
+        .get(header_size..header_size + total)
+        .ok_or_else(|| PlatformError::Os("剪贴板 DIB 像素数据被截断".into()))?;
 
-    let source = unsafe { std::slice::from_raw_parts(header.add(header_size), total) };
-    let mut rgba = Vec::with_capacity(total);
+    let mut rgba = Vec::with_capacity(width * height_abs * 4);
     let top_down = height < 0;
     for row in 0..height_abs {
         let source_row = if top_down { row } else { height_abs - 1 - row };
         let start = source_row * stride;
-        for pixel in source[start..start + stride].as_chunks::<4>().0 {
-            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0xFF]);
+        let row_bytes = &pixels[start..start + stride];
+        if bit_count == 32 {
+            for pixel in row_bytes.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0xFF]);
+            }
+        } else {
+            for pixel in row_bytes.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0xFF]);
+            }
         }
     }
 
     RawImage::from_rgba(width as u32, height_abs as u32, rgba)
         .map(Some)
         .ok_or_else(|| PlatformError::Os("剪贴板图片长度不一致".into()))
+}
+
+/// 读 `CF_BITMAP`：用 `GetDIBits` 转成 32 位 top-down RGBA，兼容 24 位位图。
+fn read_bitmap_clipboard() -> Result<Option<RawImage>> {
+    const CF_BITMAP: u32 = 2;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_BITMAP) == 0 {
+            return Ok(None);
+        }
+        open_clipboard_retry()?;
+        let handle = GetClipboardData(CF_BITMAP);
+        if handle == 0 {
+            CloseClipboard();
+            return Err(PlatformError::win32("读取剪贴板位图", GetLastError()));
+        }
+        let mut bitmap: BITMAP = std::mem::zeroed();
+        let copied = GetObjectW(
+            handle as HGDIOBJ,
+            std::mem::size_of::<BITMAP>() as i32,
+            &mut bitmap as *mut BITMAP as *mut std::ffi::c_void,
+        );
+        if copied == 0 || bitmap.bmWidth <= 0 || bitmap.bmHeight <= 0 {
+            CloseClipboard();
+            return Err(PlatformError::Os("剪贴板位图信息无效".into()));
+        }
+        let width = bitmap.bmWidth;
+        let height = bitmap.bmHeight;
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let dc = GetDC(0);
+        if dc == 0 {
+            CloseClipboard();
+            return Err(PlatformError::win32("获取屏幕 DC", GetLastError()));
+        }
+        let lines = GetDIBits(
+            dc,
+            handle as HBITMAP,
+            0,
+            height as u32,
+            pixels.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(0, dc);
+        CloseClipboard();
+        if lines == 0 {
+            return Err(PlatformError::win32("GetDIBits", GetLastError()));
+        }
+        let mut rgba = pixels;
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            pixel[3] = 0xFF;
+        }
+        RawImage::from_rgba(width as u32, height as u32, rgba)
+            .map(Some)
+            .ok_or_else(|| PlatformError::Os("剪贴板位图长度不一致".into()))
+    }
 }
 
 /// 写 `CF_DIBV5`：124 字节 `BITMAPV5HEADER` + bottom-up 的 BGRA 像素。
@@ -972,6 +1206,8 @@ fn encode_png(image: &RawImage) -> std::result::Result<Vec<u8>, String> {
         let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        // §6.1：PNG 后台补写用 Fast，不追求最小体积；DIB 已经可粘贴。
+        encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder
             .write_header()
             .map_err(|err| format!("写 PNG 头失败：{err}"))?;
@@ -1074,6 +1310,77 @@ mod tests {
             adaptive.choose(CapturePreference::Auto),
             CaptureBackend::Gdi
         );
+    }
+
+    fn dib_header(header_size: u32, width: i32, height: i32, bits: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; header_size as usize];
+        bytes[0..4].copy_from_slice(&header_size.to_le_bytes());
+        bytes[4..8].copy_from_slice(&width.to_le_bytes());
+        bytes[8..12].copy_from_slice(&height.to_le_bytes());
+        bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bytes[14..16].copy_from_slice(&bits.to_le_bytes());
+        bytes[16..20].copy_from_slice(&0u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn parse_dib_reads_32bit_top_down_and_rejects_truncated() {
+        let mut bytes = dib_header(40, 2, -2, 32);
+        // 两行，每行 2 个 BGRA：红、绿 / 蓝、白。
+        bytes.extend_from_slice(&[
+            0, 0, 255, 0, 0, 255, 0, 0, // B,G,R,A（alpha 会被补成 255）
+            255, 0, 0, 0, 255, 255, 255, 0,
+        ]);
+        let image = parse_dib(&bytes).unwrap().unwrap();
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(&image.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&image.rgba[8..12], &[0, 0, 255, 255]);
+        assert_eq!(&image.rgba[12..16], &[255, 255, 255, 255]);
+
+        assert!(parse_dib(&bytes[..50]).is_err(), "截断的 DIB 必须拒绝");
+        let bad_header = dib_header(40, 2, 2, 16);
+        assert!(parse_dib(&bad_header).is_err(), "不支持的位深必须拒绝");
+    }
+
+    #[test]
+    fn parse_dib_reads_24bit_bottom_up_with_stride() {
+        let mut bytes = dib_header(40, 1, 1, 24);
+        // 1x1 24bpp 行按 4 字节对齐：B,G,R,pad。
+        bytes.extend_from_slice(&[0, 0, 255, 0]);
+        let image = parse_dib(&bytes).unwrap().unwrap();
+        assert_eq!((image.width, image.height), (1, 1));
+        assert_eq!(image.rgba.as_ref(), &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn decode_png_supports_rgba_and_rgb() {
+        for color in [png::ColorType::Rgba, png::ColorType::Rgb] {
+            let mut out = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut out, 2, 1);
+                encoder.set_color(color);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().unwrap();
+                let data: Vec<u8> = if color == png::ColorType::Rgba {
+                    vec![255, 0, 0, 255, 0, 255, 0, 128]
+                } else {
+                    vec![255, 0, 0, 0, 255, 0]
+                };
+                writer.write_image_data(&data).unwrap();
+            }
+            let image = decode_png(&out).unwrap();
+            assert_eq!((image.width, image.height), (2, 1));
+            assert_eq!(&image.rgba[0..4], &[255, 0, 0, 255]);
+            let alpha = image.rgba[7];
+            assert_eq!(
+                alpha,
+                if color == png::ColorType::Rgba {
+                    128
+                } else {
+                    255
+                }
+            );
+        }
     }
 
     #[test]

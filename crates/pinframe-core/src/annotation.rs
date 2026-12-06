@@ -37,8 +37,9 @@ impl Tool {
         match self {
             Self::Rect => 'q',
             Self::Ellipse => 'w',
-            Self::Line => 'e',
-            Self::Arrow => 'r',
+            // 规格书 §5.6：E = 箭头，R = 直线。两者不能互换。
+            Self::Arrow => 'e',
+            Self::Line => 'r',
             Self::Pen => 't',
             Self::Highlighter => 'y',
             Self::Text => 'u',
@@ -64,18 +65,19 @@ impl Tool {
         .find(|tool| tool.key() == key)
     }
 
-    pub const fn label_zh(self) -> &'static str {
-        match self {
-            Self::Rect => "矩形",
-            Self::Ellipse => "椭圆",
-            Self::Line => "直线",
-            Self::Arrow => "箭头",
-            Self::Pen => "画笔",
-            Self::Highlighter => "荧光笔",
-            Self::Text => "文字",
-            Self::Step => "序号",
-            Self::Eraser => "橡皮",
-        }
+    pub fn label_zh(self) -> &'static str {
+        use crate::i18n::{Key, tr};
+        tr(match self {
+            Self::Rect => Key::ToolRect,
+            Self::Ellipse => Key::ToolEllipse,
+            Self::Line => Key::ToolLine,
+            Self::Arrow => Key::ToolArrow,
+            Self::Pen => Key::ToolPen,
+            Self::Highlighter => Key::ToolHighlighter,
+            Self::Text => Key::ToolText,
+            Self::Step => Key::ToolStep,
+            Self::Eraser => Key::ToolEraser,
+        })
     }
 
     pub const fn label_en(self) -> &'static str {
@@ -280,6 +282,11 @@ impl AnnotationDoc {
 
     pub fn numbering(&self) -> u32 {
         self.numbering
+    }
+
+    /// ANN-04：重置序号计数器，下一次序号从 1 开始；已有图元不变。
+    pub fn reset_numbering(&mut self) {
+        self.numbering = 0;
     }
 
     pub fn add(&mut self, mut shape: Shape) -> ShapeId {
@@ -533,9 +540,15 @@ fn catmull_rom(
 /// 用 `text` 的实际字形包围盒给文字图元定界（无字体时退回粗略估算）。
 pub fn text_bounds(font: Option<&[u8]>, text: &str, font_size: f32) -> (u32, u32) {
     let fallback = || {
+        let lines = text.lines().count().max(1);
+        let max_chars = text
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
         (
-            (text.chars().count() as f32 * font_size * 0.75).ceil() as u32,
-            font_size.ceil() as u32 * 2,
+            (max_chars as f32 * font_size * 0.75).ceil() as u32,
+            (lines as f32 * font_size * 1.25).ceil() as u32,
         )
     };
     let Some(bytes) = font else {
@@ -546,19 +559,24 @@ pub fn text_bounds(font: Option<&[u8]>, text: &str, font_size: f32) -> (u32, u32
     };
     let scale = PxScale::from(font_size);
     let scaled = parsed.as_scaled(scale);
-    let mut x = 0.0_f32;
-    let mut max_h = 0.0_f32;
+    let mut line_width = 0.0_f32;
+    let mut max_width = 0.0_f32;
+    let mut lines = 1u32;
     for ch in text.chars() {
         if ch == '\n' {
-            break;
+            max_width = max_width.max(line_width);
+            line_width = 0.0;
+            lines = lines.saturating_add(1);
+            continue;
         }
-        let id = parsed.glyph_id(ch);
-        max_h = max_h.max(scaled.height());
-        x += scaled.h_advance(id);
+        line_width += scaled.h_advance(parsed.glyph_id(ch));
     }
+    max_width = max_width.max(line_width);
+    // 与 `draw_text` 的换行间距保持一致：每行 1.25 倍字号。
+    let height = (lines as f32 * font_size * 1.25).ceil();
     (
-        (x.ceil() as u32).max(1),
-        (max_h.ceil() as u32).max(font_size.ceil() as u32),
+        (max_width.ceil() as u32).max(1),
+        (height.max(scaled.height().ceil()) as u32).max(1),
     )
 }
 
@@ -911,6 +929,25 @@ mod tests {
     }
 
     #[test]
+    fn tool_keys_match_spec_table() {
+        // 规格书 §5.6 的映射必须逐项一致：E 是箭头，R 是直线。
+        for (key, tool) in [
+            ('q', Tool::Rect),
+            ('w', Tool::Ellipse),
+            ('e', Tool::Arrow),
+            ('r', Tool::Line),
+            ('t', Tool::Pen),
+            ('y', Tool::Highlighter),
+            ('u', Tool::Text),
+            ('i', Tool::Step),
+            ('0', Tool::Eraser),
+        ] {
+            assert_eq!(Tool::from_key(key), Some(tool), "{key} 应映射到 {tool:?}");
+            assert_eq!(tool.key(), key, "{tool:?} 的键位应为 {key}");
+        }
+    }
+
+    #[test]
     fn all_nine_tools_have_unique_keys() {
         let tools = [
             Tool::Rect,
@@ -990,6 +1027,20 @@ mod tests {
         assert_eq!(doc.numbering(), 3);
         doc.undo();
         assert_eq!(doc.numbering(), 3, "撤销不改序号计数器");
+    }
+
+    #[test]
+    fn step_numbering_can_be_reset() {
+        let mut doc = AnnotationDoc::new();
+        doc.add(sample_shape(ShapeKind::Step { index: 1 }));
+        doc.add(sample_shape(ShapeKind::Step { index: 2 }));
+        assert_eq!(doc.numbering(), 2);
+        doc.reset_numbering();
+        assert_eq!(doc.numbering(), 0);
+        doc.add(sample_shape(ShapeKind::Step {
+            index: doc.numbering() + 1,
+        }));
+        assert_eq!(doc.numbering(), 1);
     }
 
     #[test]
@@ -1099,6 +1150,20 @@ mod tests {
     }
 
     #[test]
+    fn text_bounds_counts_multiple_lines() {
+        let one = text_bounds(None, "hello", 18.0);
+        let two = text_bounds(None, "hello\nworld", 18.0);
+        assert!(
+            two.1 >= one.1 * 2 - 2,
+            "两行文字高度应约为一行两倍：{:?} vs {:?}",
+            one,
+            two
+        );
+        let long = text_bounds(None, "hello world", 18.0);
+        assert!(long.0 > one.0, "宽度应按最长行计算");
+    }
+
+    #[test]
     fn text_bounds_falls_back_without_a_valid_font() {
         let measured = text_bounds(None, "hello", 18.0);
         assert!(measured.0 > 0 && measured.1 > 0);
@@ -1132,6 +1197,64 @@ mod tests {
         let out = render_annotations(&base, 64, 64, PhysicalPoint::ORIGIN, &doc, None).unwrap();
         assert_eq!(out.len(), base.len());
         assert_ne!(out, base, "矢量图元应改变像素");
+    }
+
+    #[test]
+    fn render_is_deterministic_and_png_has_selection_size() {
+        let mut doc = AnnotationDoc::new();
+        doc.add(sample_shape(ShapeKind::Rect));
+        doc.add(Shape {
+            id: ShapeId(0),
+            kind: ShapeKind::Arrow {
+                start: PhysicalPoint::new(2, 2),
+                end: PhysicalPoint::new(60, 40),
+            },
+            style: ShapeStyle::new([0, 128, 255], 5),
+            bounds: PhysicalRect::new(2, 2, 60, 40),
+        });
+        let base = vec![120u8; 64 * 64 * 4];
+        let first = render_annotations(&base, 64, 64, PhysicalPoint::ORIGIN, &doc, None).unwrap();
+        let second = render_annotations(&base, 64, 64, PhysicalPoint::ORIGIN, &doc, None).unwrap();
+        assert_eq!(first, second, "同一文档同一底图必须逐像素确定");
+
+        let png = crate::export::encode_png(64, 64, &first).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(
+            u32::from_be_bytes(png[16..20].try_into().unwrap()),
+            64,
+            "导出宽度 = 选区宽度"
+        );
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 64);
+    }
+
+    #[test]
+    fn random_add_undo_redo_keeps_document_consistent() {
+        let mut doc = AnnotationDoc::new();
+        let mut seed = 0x1234_5678u64;
+        for step in 0..120 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            match seed % 5 {
+                0..=2 => {
+                    let mut shape = sample_shape(ShapeKind::Rect);
+                    shape.bounds = PhysicalRect::new(step % 20, 3, 10, 10);
+                    doc.add(shape);
+                }
+                3 => {
+                    doc.undo();
+                }
+                _ => {
+                    doc.redo();
+                }
+            }
+            // 任何时刻图元 ID 唯一，且数量不超过新增次数。
+            let mut ids: Vec<ShapeId> = doc.shapes().iter().map(|shape| shape.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), doc.len(), "图元 ID 不能重复");
+        }
+        // 新操作必须清空重做栈。
+        doc.add(sample_shape(ShapeKind::Ellipse));
+        assert!(!doc.redo());
     }
 
     #[test]
