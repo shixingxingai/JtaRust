@@ -12,7 +12,18 @@ allow = [
     "Unicode-3.0",
     "CC0-1.0",
     "Unlicense",
+    # egui 默认字体（epaint_default_fonts）：Ubuntu Light / Noto Emoji / Hack。
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    # jpeg-encoder 内含 IJG 许可的压缩代码。
+    "IJG",
+    # option-ext（directories 的传递依赖）：MPL-2.0，未修改，源码可从 crates.io 获取。
+    "MPL-2.0",
 ]
+
+[advisories]
+# time 已升级到 >=0.3.47（RUSTSEC-2026-0009）；chrono 已移除（RUSTSEC-2026-0543）。
+version = 2
 
 [bans]
 multiple-versions = "warn"

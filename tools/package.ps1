@@ -103,7 +103,9 @@ if (Get-Command cargo-cyclonedx -ErrorAction SilentlyContinue) {
 
 # 第三方许可清单（§11.8）。cargo-about 可用时优先用它；否则用 cargo metadata
 # 生成「包名 + 版本 + SPDX」清单，至少让 Release 可审计。
+# 每次打包都重新生成：依赖变化后沿用旧清单会让 Release 资产与实际二进制不一致。
 $licenseFile = Join-Path $dist "THIRD-PARTY-LICENSES.txt"
+Remove-Item -Force $licenseFile -ErrorAction SilentlyContinue
 if (Get-Command cargo-about -ErrorAction SilentlyContinue) {
     & cargo about generate about.hbs --output-file $licenseFile
     if ($LASTEXITCODE -ne 0) { Write-Warning "cargo about 生成失败，回退到 cargo metadata 清单。" }

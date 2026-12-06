@@ -89,15 +89,15 @@ fn unique_path(dir: &Path, name: &str, format: &str) -> PathBuf {
 }
 
 fn local_time() -> Result<CivilTime> {
-    use chrono::{Datelike, Local, Timelike};
-    let now = Local::now();
+    // 拿不到本地时区时退回 UTC：文件名只是排序/可读用途，不能因此失败。
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
     Ok(CivilTime {
         year: now.year(),
-        month: now.month(),
-        day: now.day(),
-        hour: now.hour(),
-        minute: now.minute(),
-        second: now.second(),
+        month: now.month() as u32,
+        day: now.day() as u32,
+        hour: now.hour() as u32,
+        minute: now.minute() as u32,
+        second: now.second() as u32,
     })
 }
 

@@ -12,6 +12,9 @@ and their licenses (THIRD-PARTY-LICENSES). Where the SBOM toolchain generates a
 workspace-level bill of materials, it is included as bom.xml. Those files are
 authoritative for the exact set of dependencies of a given build.
 
-The source tree embeds no third-party fonts, icons, or artwork at this stage.
-If that changes, the relevant license text will be added to this NOTICE and to
-the generated THIRD-PARTY-LICENSES file.
+The binary embeds egui's default fonts (Ubuntu Light, Noto Emoji, Hack) via
+epaint_default_fonts; those fonts are distributed under OFL-1.1,
+Ubuntu-font-1.0 and Apache-2.0. JPG encoding uses jpeg-encoder, which includes
+IJG-licensed code. option-ext (MPL-2.0) is used unmodified as a transitive
+dependency of directories. See THIRD-PARTY-LICENSES and the upstream crates
+for the full license texts.

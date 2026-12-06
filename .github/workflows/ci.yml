@@ -53,8 +53,13 @@ jobs:
       - name: Build (ci profile)
         run: cargo build -p pinframe-app --profile ci
 
-      - name: License audit
-        uses: EmbarkStudios/cargo-deny-action@v2
+      # cargo-deny-action 是 Docker 容器动作，Windows runner 不支持；
+      # 用 taiki-e 安装二进制后直接执行，许可证与 advisory 检查保持不变。
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: License & advisory audit
+        run: cargo deny check
 
   coverage:
     name: coverage gate (core + platform >= 70%)

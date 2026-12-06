@@ -19,10 +19,10 @@ license = "MIT OR Apache-2.0"
 authors = ["Pinframe contributors"]
 
 [workspace.dependencies]
-pinframe-core = { path = "crates/pinframe-core" }
-pinframe-platform = { path = "crates/pinframe-platform" }
-pinframe-win = { path = "crates/pinframe-win" }
-pinframe-ui = { path = "crates/pinframe-ui" }
+pinframe-core = { version = "0.1.0", path = "crates/pinframe-core" }
+pinframe-platform = { version = "0.1.0", path = "crates/pinframe-platform" }
+pinframe-win = { version = "0.1.0", path = "crates/pinframe-win" }
+pinframe-ui = { version = "0.1.0", path = "crates/pinframe-ui" }
 
 anyhow = "1"
 thiserror = "2"
@@ -48,7 +48,9 @@ egui-winit = { version = "0.31", default-features = false }
 pollster = "0.4"
 
 # OUT-02：文件名模板要本地时间；JPG 用轻量编码器（不引 image 全家桶）。
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# 用 time 而不是 chrono：chrono 0.4 已被 RustSec 标记为 unmaintained（RUSTSEC-2026-0543），
+# time >= 0.3.47 同时修复了 RUSTSEC-2026-0009。
+time = { version = "0.3.47", features = ["local-offset"] }
 jpeg-encoder = "0.6"
 
 # M3 标注：矢量光栅化用 tiny-skia；文字用 ab_glyph 直接从字体字节取轮廓。

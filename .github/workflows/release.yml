@@ -29,8 +29,13 @@ jobs:
           cargo run -p pinframe-xtask -- check-arch
           cargo run -p pinframe-xtask -- check-privacy
 
-      - name: License audit
-        uses: EmbarkStudios/cargo-deny-action@v2
+      # cargo-deny-action 是 Docker 容器动作，Windows runner 不支持；
+      # 用 taiki-e 安装二进制后直接执行，许可证与 advisory 检查保持不变。
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: License & advisory audit
+        run: cargo deny check
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov

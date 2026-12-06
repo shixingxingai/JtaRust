@@ -628,7 +628,16 @@ fn reset_config() -> Result<i32> {
         return Ok(0);
     }
     // §6.6：重置必须**先备份再重建**，不能直接删掉用户的热键与保存目录。
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let stamp = format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        now.year(),
+        now.month() as u8,
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
     let backup = path.with_extension(format!("toml.bak-{stamp}"));
     std::fs::rename(&path, &backup).with_context(|| format!("备份配置失败：{}", path.display()))?;
     crate::config::Config::default().save(&path)?;
