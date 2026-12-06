@@ -1,0 +1,4 @@
+# 默认由仓库所有者审查所有变更。
+# 配合 main 分支保护：其他人的 PR 需要 @shixingxingai 的 Code Owner 批准；
+# 所有者本人的 PR 可按管理员权限合并。
+* @shixingxingai
