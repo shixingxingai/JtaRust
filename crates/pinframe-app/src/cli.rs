@@ -3,6 +3,7 @@
 //! 无参数 = GUI。带参数时**不建窗口**，在控制台里跑完就退出，
 //! 这样脚本、快捷方式、第三方工具可以直接调用，也不会因为起窗口抢焦点。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -13,42 +14,59 @@ use pinframe_win::{WinBackend, WinOptions};
 /// 等一次抓取的上限。4K 三屏在慢机上也要几秒余量，超过就是真的卡住了。
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Gui,
     Probe,
     Capture,
     CaptureFull,
+    /// `--pin <file>`：把本地 PNG/JPG 贴到屏幕（SYS-08）。
+    PinFile(String),
     Version,
     Help,
     ResetConfig,
 }
 
+impl Command {
+    fn label(&self) -> &'static str {
+        match self {
+            Command::Probe => "--probe",
+            Command::Capture => "--capture",
+            Command::CaptureFull => "--capture-full",
+            Command::PinFile(_) => "--pin",
+            Command::Version => "--version",
+            Command::Help => "--help",
+            Command::ResetConfig => "--reset-config",
+            Command::Gui => "GUI",
+        }
+    }
+}
+
 /// 纯函数，方便单测：参数非法返回人话，不要 panic。
 pub fn parse(args: &[String]) -> std::result::Result<Command, String> {
     let mut chosen: Option<Command> = None;
-    for arg in args {
-        let parsed = match arg.as_str() {
-            "--probe" => Command::Probe,
-            "--capture" => Command::Capture,
-            "--capture-full" => Command::CaptureFull,
-            "--version" | "-V" => Command::Version,
-            "--help" | "-h" => Command::Help,
-            "--reset-config" => Command::ResetConfig,
-            other => return Err(format!("未知参数：{other}")),
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let parsed = if arg == "--pin" {
+            let file = iter
+                .next()
+                .ok_or_else(|| "--pin 后面需要跟一个图片路径".to_string())?;
+            Command::PinFile(file.clone())
+        } else {
+            match arg.as_str() {
+                "--probe" => Command::Probe,
+                "--capture" => Command::Capture,
+                "--capture-full" => Command::CaptureFull,
+                "--version" | "-V" => Command::Version,
+                "--help" | "-h" => Command::Help,
+                "--reset-config" => Command::ResetConfig,
+                other => return Err(format!("未知参数：{other}")),
+            }
         };
-        if let Some(previous) = chosen {
+        if let Some(previous) = &chosen {
             return Err(format!(
                 "一次只能指定一个模式（已有 {}，又给了 {arg}）",
-                match previous {
-                    Command::Probe => "--probe",
-                    Command::Capture => "--capture",
-                    Command::CaptureFull => "--capture-full",
-                    Command::Version => "--version",
-                    Command::Help => "--help",
-                    Command::ResetConfig => "--reset-config",
-                    Command::Gui => unreachable!(),
-                }
+                previous.label()
             ));
         }
         chosen = Some(parsed);
@@ -83,12 +101,13 @@ pub fn run() -> Result<i32> {
         }
         Command::ResetConfig => reset_config(),
         Command::Gui => {
-            crate::run()?;
+            crate::gui::run()?;
             Ok(0)
         }
         Command::Probe => probe(),
         Command::Capture => capture_overlay(),
         Command::CaptureFull => capture_full(),
+        Command::PinFile(path) => pin_file(&path),
     }
 }
 
@@ -98,15 +117,27 @@ fn print_help() {
          \n\
          用法：pinframe [选项]\n\
          \n\
-         不带参数            启动界面（当前 M1：仅空窗口）\n\
+         不带参数            常驻托盘，监听全局热键与托盘菜单\n\
          --probe             打印显示器/虚拟桌面信息，实测一次抓屏耗时\n\
          --capture           冻结屏幕并打开选区覆盖层（等同按 F1）；拖拽选区后回车或双击复制\n\
          --capture-full      截取光标所在显示器并复制到剪贴板（不进覆盖层）\n\
+         --pin <file>        把本地 PNG/JPG 贴到屏幕（Esc 关闭，Shift+Esc 关全部）\n\
          --reset-config      删除配置文件后使用默认设置\n\
          --version, -V       打印版本\n\
          --help, -h          显示本帮助",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+/// `#RRGGBB` → RGB；不合法时回退产品强调色（§9.6 `[annotate]`）。
+fn parse_color(value: &str) -> [u8; 3] {
+    let value = value.trim().trim_start_matches('#');
+    if value.len() != 6 {
+        return [0xFF, 0x3B, 0x30];
+    }
+    let channel =
+        |range: std::ops::Range<usize>| u8::from_str_radix(&value[range], 16).unwrap_or(0xFF);
+    [channel(0..2), channel(2..4), channel(4..6)]
 }
 
 fn init_logging() -> Result<crate::logging::LogGuard> {
@@ -247,6 +278,46 @@ fn probe() -> Result<i32> {
     Ok(0)
 }
 
+/// `--pin <file>`：解码本地 PNG/JPG，按配置预算创建贴图窗口（SYS-08）。
+fn pin_file(path: &str) -> Result<i32> {
+    let _guard = init_logging()?;
+    let config = load_config()?;
+    let decoded = image::open(path).with_context(|| format!("读取图片失败：{path}"))?;
+    let rgba = decoded.to_rgba8();
+    let image = RawImage::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
+        .context("图片解码结果长度不一致")?;
+    if !pinframe_ui::pin::budget_allows(
+        0,
+        0,
+        &image,
+        config.pin.max_windows as usize,
+        config.pin.max_total_megapixels,
+    ) {
+        anyhow::bail!("图片尺寸超出贴图总像素预算");
+    }
+    let cursor = pinframe_win::cursor_position()
+        .map(|point| pinframe_core::geom::PhysicalPoint::new(point.x, point.y));
+    let item = pinframe_ui::pin::PinImage {
+        image,
+        position: cursor,
+    };
+    let clipboard = pinframe_win::clipboard_writer();
+    let options = pinframe_ui::pin::PinOptions {
+        font: pinframe_win::system_cjk_font(),
+        opacity: config.pin.default_opacity,
+        shadow: config.pin.shadow,
+        host: Some(Arc::new(crate::gui::AppPinHost)),
+        copy: Some(Arc::new(move |image| {
+            if let Err(err) = clipboard.write_image(image) {
+                eprintln!("贴图复制失败：{err}");
+            }
+        })),
+        save: None,
+    };
+    pinframe_ui::pin::run_pins(vec![item], options)?;
+    Ok(0)
+}
+
 /// 冻结屏幕 → 覆盖层选区 → 裁剪 → 剪贴板。等价于规格书的 CAP-01/CAP-03 交互，
 /// 只是触发方式暂时是命令行（全局热键在 M5）。
 fn capture_overlay() -> Result<i32> {
@@ -261,21 +332,30 @@ fn capture_overlay() -> Result<i32> {
     let frozen = pinframe_ui::overlay::FrozenFrame::from(frame.clone());
 
     let started = std::time::Instant::now();
+    // 同一份字体同时给 egui 预览与 tiny-skia/ab_glyph 导出，避免「编辑时与导出后不一致」。
+    let font = pinframe_win::system_cjk_font();
     let options = pinframe_ui::overlay::OverlayOptions {
-        // egui 自带字体没有 CJK，中文按钮靠系统字体；拿不到就自动切成英文。
-        font: pinframe_win::system_cjk_font(),
+        font: font.clone(),
+        color: parse_color(&config.annotate.default_color),
+        width: u32::from(config.annotate.default_width).clamp(1, 20),
+        copy_text: None,
+        ime_position: None,
+        // CLI 是独立进程，拿不到窗口句柄；IME 定位只在常驻 GUI 里接线。
+        host: None,
     };
     let outcome = pinframe_ui::overlay::run(frozen, options).context("覆盖层运行失败")?;
-    let (rect, save) = match outcome {
+    let (result, save, pin) = match outcome {
         pinframe_ui::overlay::Outcome::Cancelled => {
             println!("已取消（未写入剪贴板）");
             return Ok(0);
         }
-        pinframe_ui::overlay::Outcome::Selected(rect) => (rect, false),
-        pinframe_ui::overlay::Outcome::Save(rect) => (rect, true),
+        pinframe_ui::overlay::Outcome::Selected(result) => (result, false, false),
+        pinframe_ui::overlay::Outcome::Save(result) => (result, true, false),
+        pinframe_ui::overlay::Outcome::Pin(result) => (result, false, true),
     };
+    let rect = result.rect;
 
-    let (width, height, rgba) = crop_rgba(
+    let (width, height, cropped) = crop_rgba(
         frame.width,
         frame.height,
         frame.origin_x,
@@ -284,28 +364,51 @@ fn capture_overlay() -> Result<i32> {
         rect,
     )
     .with_context(|| format!("选区 {rect} 不在冻结帧 {} 内", frame.bounds()))?;
-    let image = RawImage::from_rgba(width, height, rgba).context("裁剪结果长度不一致")?;
+    // M3：提交时按 z 序用 CPU 光栅化标注，越界图元由 core 裁掉（ANN-10）。
+    let rgba = pinframe_core::annotation::render_annotations(
+        &cropped,
+        width,
+        height,
+        pinframe_core::geom::PhysicalPoint::new(rect.x, rect.y),
+        &result.doc,
+        font.as_deref(),
+    )
+    .map_err(anyhow::Error::msg)
+    .context("标注光栅化失败")?;
+    let image = RawImage::from_rgba(width, height, rgba).context("成品图长度不一致")?;
 
     if save {
         // OUT-02：只落盘，不动剪贴板（「另存为」的语义）。
         let path = crate::save::save_image(&image, &config).context("另存为失败")?;
         println!(
-            "已保存：{}（{}x{}，覆盖层用时 {} ms）",
+            "已保存：{}（{}x{}，标注 {} 个，覆盖层用时 {} ms）",
             path.display(),
             width,
             height,
+            result.doc.len(),
             started.elapsed().as_millis()
+        );
+    } else if pin {
+        // CLI 是一次性进程：没有常驻贴图窗口，退化成「复制成品图」并给出提示。
+        backend.write_image(&image).context("写入剪贴板失败")?;
+        backend.flush_async();
+        println!(
+            "已生成贴图内容（{}x{}，标注 {} 个）；CLI 模式请运行无参 GUI 后用 Ctrl+T 贴到屏幕",
+            width,
+            height,
+            result.doc.len()
         );
     } else {
         backend.write_image(&image).context("写入剪贴板失败")?;
         // 进程即将退出，必须等 PNG 补写落袋，否则线程被直接杀掉（§9.5 双格式）。
         backend.flush_async();
         println!(
-            "已复制选区：{}x{} @({}, {})，覆盖层用时 {} ms",
+            "已复制选区：{}x{} @({}, {})，标注 {} 个，覆盖层用时 {} ms",
             width,
             height,
             rect.x,
             rect.y,
+            result.doc.len(),
             started.elapsed().as_millis()
         );
     }

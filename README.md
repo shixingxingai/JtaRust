@@ -2,10 +2,9 @@
 
 以 Rust 为基础的截图 + 贴图工具。按 F1 框选、标注、复制；按 F3 把图片钉在屏幕上，可拖动、缩放、调透明度、鼠标穿透。
 
-> 当前处于 **M2（覆盖层与输出）**：WGC/GDI 捕获、剪贴板双格式、wgpu+egui 覆盖层
-> （压暗/选区/放大镜/尺寸标签/色值/工具栏）、另存 PNG/JPG 都已跑通；
-> 标注（M3）、贴图（M4）尚未实现。
-> 规格书见 [`docs/spec.md`](docs/spec.md)。
+> 当前处于 **M6（打包发布）**：捕获、标注、贴图、热键/托盘/设置、安装包脚本均已落地。
+> 预览/导出双路径黄金图、中文 IME、4K/双屏、签名与.Inno 安装包仍需在具备条件的环境验证，
+> 详见 [`docs/release.md`](docs/release.md) 与 [`docs/spec.md`](docs/spec.md) §14.1。
 
 ## 状态
 
@@ -28,11 +27,11 @@
 | 另存 PNG / JPG（目录 / 模板 / 质量） | ✅ M2 |
 | 工具链固定（`rust-toolchain.toml`） | ✅ M0 |
 | CI 门禁（fmt / clippy / test / arch / privacy / 覆盖率 / deny） | ✅ M0 |
-| 覆盖层预创建（§9.1） | ⬜ M1（实测窗口+surface 首帧 40 ms，暂不需要） |
-| 标注引擎 | ⬜ M3 |
-| 贴图窗口 | ⬜ M4 |
-| 热键、托盘、设置 | ⬜ M5 |
-| 签名与安装包 | ⬜ M6 |
+| 覆盖层预创建（§9.1） | ⬜ M1（2560×1440@125% 实测热键→首帧 89–91 ms，已低于 120 ms；4K/三屏仍需预创建） |
+| 标注引擎（11 工具 / 撤销重做 / 像素效果 / CPU 导出） | ✅ M3（黄金图双路径待补） |
+| 贴图窗口（拖动 / 缩放 / 透明度 / 穿透 / 像素预算） | ✅ M4（Intel 核显透明窗未验证） |
+| 热键、托盘、单实例、自启、设置、AttachConsole | ✅ M5（真实冲突提示待 CI 验证） |
+| 资源嵌入 / 签名脚本 / Inno Setup / SBOM / Release 流水线 | ✅ M6（证书与工具需外部提供） |
 | macOS | ⬜ v2（设计见规格书附录 C） |
 
 ## 构建与运行
@@ -51,6 +50,7 @@ cargo run -p pinframe-app -- --capture        # 冻结屏幕 + 选区覆盖层�
 cargo run -p pinframe-app -- --probe          # 显示器/抓取偏好 + 冷/热两次抓屏耗时 + 剪贴板自检
 cargo run -p pinframe-win --example wgc_spike # S0：WGC 首帧/读回耗时实测
 cargo run -p pinframe-app -- --capture-full   # 截当前显示器并复制到剪贴板
+cargo run -p pinframe-app -- --pin <file>     # 把本地 PNG/JPG 贴到屏幕
 cargo run -p pinframe-app -- --version
 cargo run -p pinframe-app -- --help
 ```
@@ -102,14 +102,19 @@ cargo llvm-cov -p pinframe-core -p pinframe-platform --fail-under-lines 70
 
 ```
 crates/
-  pinframe-core/       几何、图元、撤销、导出（纯逻辑，可单测）
-  pinframe-platform/   平台 trait：捕获、剪贴板、热键、自启、窗口扩展
-  pinframe-win/        Windows 实现（WGC/GDI 捕获、剪贴板、显示器）
-  pinframe-ui/         窗口与渲染（wgpu + egui 覆盖层）
-  pinframe-app/        配置、日志、装配
+  pinframe-core/       几何、标注图元、撤销、像素效果、导出（纯逻辑，可单测）
+  pinframe-platform/   平台 trait：捕获、剪贴板、热键、托盘、单实例、窗口扩展
+  pinframe-win/        Windows 实现（WGC/GDI、剪贴板、热键、托盘、单实例、窗口样式）
+  pinframe-ui/         覆盖层 / 贴图 / 设置窗口（wgpu + egui）
+  pinframe-app/        配置、日志、系统装配、状态与动作分发
   pinframe-xtask/      check-arch / check-privacy 等仓库检查
+installer/
+  Pinframe.iss         Inno Setup 6 安装包脚本
+tools/
+  package.ps1          构建 / 签名 / 安装包 / SBOM / 校验和
 docs/
   spec.md              开发规格书
+  release.md           发版流程与未验证项
 ```
 
 ## 数据位置

@@ -15,5 +15,7 @@
 lcov.info
 *.profraw
 
-# 本地安装器缓存（不入库）
-/tools/
+# 本地安装器缓存（不入库）；打包脚本必须入库，否则 CI checkout 里没有它
+/tools/*
+!/tools/package.ps1
+!/tools/sign-dev.ps1

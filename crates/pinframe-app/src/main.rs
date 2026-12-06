@@ -1,11 +1,12 @@
 // GUI 用 windows 子系统，避免双击时弹控制台。
-// 注意：release 版的 `--probe` / `--capture-full` 因此看不到控制台输出（功能本身照常执行，
-// 摘要也写进日志）。控制台接管（AttachConsole）随 M5 的 SYS-08 一起补。
+// CLI 模式在 M5 用 AttachConsole 挂到父进程控制台后输出（SYS-08）。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // release 下没有控制台时挂接父进程；GUI 或已有控制台时是空操作。
+    pinframe_win::attach_console();
     match pinframe_app::cli::run() {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {

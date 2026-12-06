@@ -1,0 +1,65 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Gates
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo run -p pinframe-xtask -- check-arch
+          cargo run -p pinframe-xtask -- check-privacy
+
+      - name: License audit
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked
+
+      - name: Package (x64 + arm64, signed when secrets are present)
+        shell: pwsh
+        env:
+          SIGNTOOL: C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\signtool.exe
+          PINFRAME_PFX: ${{ secrets.PINFRAME_PFX_BASE64 }}
+          PINFRAME_PFX_PASSWORD: ${{ secrets.PINFRAME_PFX_PASSWORD }}
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          if ($env:PINFRAME_PFX) {
+            $bytes = [Convert]::FromBase64String($env:PINFRAME_PFX)
+            [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\pinframe.pfx", $bytes)
+            $env:PINFRAME_PFX = "$env:RUNNER_TEMP\pinframe.pfx"
+          }
+          ./tools/package.ps1 -Version $version
+
+      - name: Verify checksums
+        shell: pwsh
+        run: Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
+            dist/bom.xml
+          generate_release_notes: true
+          draft: true

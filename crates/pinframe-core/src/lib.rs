@@ -3,6 +3,7 @@
 //! 约束（见规格书 §15）：本 crate 不得依赖任何平台 crate，
 //! 不得出现 `windows::` / `HWND` / `VK_*` / `objc2`。
 
+pub mod annotation;
 pub mod export;
 pub mod geom;
 

@@ -12,6 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
+use raw_window_handle::RawWindowHandle;
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, PlatformError>;
@@ -201,6 +202,66 @@ pub struct KeyCombo {
     pub key: KeyCode,
 }
 
+impl KeyCombo {
+    /// 解析配置里的 `Ctrl+Shift+F3` / `F1` / `Shift+F1`（逻辑修饰键，§5.6）。
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut combo = Self {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            key: KeyCode::Escape,
+        };
+        let mut key = None;
+        for part in value.split('+') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => combo.ctrl = true,
+                "alt" => combo.alt = true,
+                "shift" => combo.shift = true,
+                "meta" | "win" | "cmd" => combo.meta = true,
+                other if other.starts_with('f') => {
+                    let number: u8 = other[1..].parse().ok()?;
+                    if !(1..=24).contains(&number) {
+                        return None;
+                    }
+                    key = Some(KeyCode::Function(number));
+                }
+                other => {
+                    let mut chars = other.chars();
+                    let first = chars.next()?;
+                    if chars.next().is_some() {
+                        return None;
+                    }
+                    key = Some(KeyCode::Character(first.to_ascii_uppercase()));
+                }
+            }
+        }
+        combo.key = key?;
+        Some(combo)
+    }
+}
+
+#[cfg(test)]
+mod key_combo_tests {
+    use super::*;
+
+    #[test]
+    fn parses_configured_hotkeys() {
+        assert_eq!(
+            KeyCombo::parse("Ctrl+Shift+F3"),
+            Some(KeyCombo {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                meta: false,
+                key: KeyCode::Function(3),
+            })
+        );
+        assert_eq!(KeyCombo::parse("F1").unwrap().key, KeyCode::Function(1));
+        assert!(KeyCombo::parse("Ctrl+").is_none());
+    }
+}
+
 pub trait ScreenCapture: Send + Sync {
     /// 枚举显示器与虚拟桌面包围盒。**每次热键都重新调用**，不缓存（§3.1）。
     fn monitors(&self) -> Result<Vec<MonitorInfo>>;
@@ -226,6 +287,12 @@ pub trait ClipboardImage: Send + Sync {
     /// 同步写 `CF_DIBV5`（「剪贴板可用」以它为准，§9.5），随后异步补写 `PNG`。
     fn write_image(&self, image: &RawImage) -> Result<()>;
 
+    /// `C` 复制色值走这里；v1 只写 UTF-16 纯文本。
+    fn write_text(&self, text: &str) -> Result<()> {
+        let _ = text;
+        Err(PlatformError::NotImplemented("写纯文本剪贴板"))
+    }
+
     /// 剪贴板上是否已有 `PNG` 格式（§9.5 双格式，`--probe` 用它自检）。
     ///
     /// 给默认实现是为了不逼 macOS 实现照搬 Windows 的格式名。
@@ -241,6 +308,11 @@ pub trait ClipboardImage: Send + Sync {
 pub trait HotkeyManager {
     fn register(&mut self, id: HotkeyId, combo: KeyCombo) -> Result<()>;
     fn unregister_all(&mut self);
+    /// 注册失败时给出占用方提示（SYS-01）。拿不到进程名时也要返回一句人话。
+    fn probe_conflict(&self, combo: KeyCombo) -> Result<Option<String>> {
+        let _ = combo;
+        Ok(None)
+    }
 }
 
 pub trait Autostart {
@@ -249,14 +321,50 @@ pub trait Autostart {
     fn is_enabled(&self) -> Result<bool>;
 }
 
-/// 窗口的平台特化行为。
+/// 托盘菜单项。`id` 与 `TrayAction` 的序号一致，action 由 app 层解释。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    pub id: u32,
+    pub label: String,
+    pub enabled: bool,
+}
+
+pub trait Tray: Send + Sync {
+    fn set_menu(&self, items: Vec<MenuItem>) -> Result<()>;
+}
+
+pub trait Notifier: Send + Sync {
+    fn notify(&self, title: &str, body: &str) -> Result<()>;
+}
+
+pub trait SingleInstance: Send + Sync {
+    /// true 表示本进程是首实例。
+    fn acquire(&self) -> Result<bool>;
+    /// 把命令行参数转发给已有实例（§9.7）。
+    fn forward(&self, args: &[String]) -> Result<()>;
+}
+
+/// 窗口的平台特化行为（§7.3）。
 ///
-/// M4 落地：届时由平台 crate 针对原生窗口句柄实现，
-/// `pinframe-ui` 不直接写 `WS_EX_*` 样式位。
-pub trait WindowExt {
+/// 唯一合法的句柄通道是 `raw-window-handle`：UI 持有 winit 窗口，
+/// app 把 `window_handle()` 交给平台 crate 转成原生句柄。
+/// `pinframe-ui` 因此不直接写任何 `WS_EX_*` 样式位。
+pub trait WindowExt: Send + Sync {
+    fn attach(handle: RawWindowHandle) -> Result<Self>
+    where
+        Self: Sized;
+
     fn set_click_through(&self, on: bool);
     fn set_always_on_top(&self, on: bool);
     fn set_skip_taskbar(&self, on: bool);
+    /// 用户在托盘里隐藏/显示贴图（真的从屏幕消失）。
+    fn set_cloaked(&self, on: bool);
+    /// 只对抓屏隐藏：窗口仍显示在屏幕上，但不进 WGC/GDI 的冻结帧（§5.1）。
+    fn set_capture_hidden(&self, on: bool);
+    /// IME 候选框定位（R1 降级方案）：物理像素坐标。
+    fn set_ime_position(&self, x: i32, y: i32);
+    /// 当前窗口在 `ScreenSpace` 下的物理矩形。
+    fn outer_rect(&self) -> Result<PhysicalRect>;
 }
 
 #[cfg(test)]

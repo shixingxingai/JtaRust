@@ -1,0 +1,93 @@
+<#
+.SYNOPSIS
+  Pinframe 发版打包（规格书 §10.2 / §10.4）。
+.DESCRIPTION
+  构建 x64/arm64 release、可选 Authenticode 签名、可选 Inno Setup 安装包与 SBOM，
+  最后生成 SHA256SUMS。缺少证书或工具时不会失败，而是把该步骤标成 SKIP 并说明原因。
+.PARAMETER Version
+  写入版本资源的版本号，例如 1.0.0。
+.PARAMETER NoSign
+  跳过签名（本机开发包）。
+.PARAMETER Targets
+  要构建的目标，默认 x64 + arm64。
+#>
+param(
+    [string]$Version = "0.1.0",
+    [switch]$NoSign,
+    [string[]]$Targets = @("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$dist = Join-Path $root "dist"
+New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+$env:PINFRAME_VERSION = $Version
+$artifacts = @()
+
+foreach ($target in $Targets) {
+    Write-Host "==> cargo build --release --target $target"
+    & cargo build --manifest-path (Join-Path $root "Cargo.toml") --release --target $target -p pinframe-app
+    if ($LASTEXITCODE -ne 0) { throw "构建 $target 失败" }
+
+    $source = Join-Path $root "target/$target/release/pinframe.exe"
+    if (-not (Test-Path $source)) { throw "找不到产物：$source" }
+    $short = if ($target -like "aarch64*") { "arm64" } else { "x64" }
+    $destination = Join-Path $dist "pinframe-$short.exe"
+    Copy-Item -Force $source $destination
+    $artifacts += $destination
+}
+
+if (-not $NoSign) {
+    $signtool = $env:SIGNTOOL
+    $pfx = $env:PINFRAME_PFX
+    $password = $env:PINFRAME_PFX_PASSWORD
+    if ($signtool -and $pfx -and $password -and (Test-Path $signtool)) {
+        foreach ($file in $artifacts) {
+            & $signtool sign /f $pfx /p $password /fd sha256 /tr http://timestamp.digicert.com /td sha256 $file
+            if ($LASTEXITCODE -ne 0) { throw "签名失败：$file" }
+        }
+    } else {
+        Write-Warning "SKIP 签名：需要 SIGNTOOL / PINFRAME_PFX / PINFRAME_PFX_PASSWORD（见 docs/release.md）。"
+    }
+} else {
+    Write-Warning "SKIP 签名：显式指定了 -NoSign。"
+}
+
+$iss = Join-Path $root "installer/Pinframe.iss"
+$iscc = $env:ISCC
+if (-not $iscc) {
+    $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+}
+if (Test-Path $iscc) {
+    & $iscc "/DAppVersion=$Version" $iss
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败" }
+    $setup = Get-ChildItem -Path $dist -Filter "Pinframe-setup-$Version.exe" | Select-Object -First 1
+    if ($setup) {
+        $artifacts += $setup.FullName
+        if (-not $NoSign -and $env:SIGNTOOL -and $env:PINFRAME_PFX) {
+            & $env:SIGNTOOL sign /f $env:PINFRAME_PFX /p $env:PINFRAME_PFX_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $setup.FullName
+        }
+    }
+} else {
+    Write-Warning "SKIP 安装包：找不到 Inno Setup 6（ISCC.exe）。"
+}
+
+& cargo cyclonedx --manifest-path (Join-Path $root "Cargo.toml") --all
+if ($LASTEXITCODE -eq 0) {
+    $sbom = Join-Path $root "bom.xml"
+    if (Test-Path $sbom) { Move-Item -Force $sbom (Join-Path $dist "bom.xml") }
+} else {
+    Write-Warning "SKIP SBOM：cargo cyclonedx 不可用（cargo install cargo-cyclonedx）。"
+}
+
+$sums = Join-Path $dist "SHA256SUMS.txt"
+$lines = foreach ($file in $artifacts) {
+    if (Test-Path $file) {
+        $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
+        "$hash  $([System.IO.Path]::GetFileName($file))"
+    }
+}
+Set-Content -Path $sums -Value $lines -Encoding utf8
+Write-Host "完成：$dist"
+Get-Content $sums

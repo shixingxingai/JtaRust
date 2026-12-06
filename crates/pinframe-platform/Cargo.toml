@@ -10,3 +10,4 @@ publish = false
 [dependencies]
 pinframe-core.workspace = true
 thiserror.workspace = true
+raw-window-handle.workspace = true

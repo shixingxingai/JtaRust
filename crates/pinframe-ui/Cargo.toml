@@ -12,6 +12,7 @@ pinframe-core.workspace = true
 pinframe-platform.workspace = true
 
 anyhow.workspace = true
+raw-window-handle.workspace = true
 wgpu.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true

@@ -7,6 +7,11 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
+# 发布产物必须是 `pinframe.exe`：installer/Pinframe.iss 与 tools/package.ps1 都按这个名字找。
+[[bin]]
+name = "pinframe"
+path = "src/main.rs"
+
 [dependencies]
 pinframe-core.workspace = true
 pinframe-platform.workspace = true
@@ -14,10 +19,15 @@ pinframe-ui.workspace = true
 pinframe-win.workspace = true
 
 anyhow.workspace = true
+raw-window-handle.workspace = true
 directories.workspace = true
+image.workspace = true
 serde.workspace = true
 toml.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

@@ -51,15 +51,33 @@ pollster = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 jpeg-encoder = "0.6"
 
+# M3 标注：矢量光栅化用 tiny-skia；文字用 ab_glyph 直接从字体字节取轮廓。
+# 不引 image 全家桶：编解码已经在 core/export 里各自落地。
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+ab_glyph = "0.2"
+
+# M4：UI 与平台之间唯一的窗口句柄通道（§7.3），只传类型不碰平台代码。
+raw-window-handle = "0.6"
+
 # Windows API。固定在 0.52（= winit 已使用的版本线）：0.59+ 改用 raw-dylib 链接，
 # 在本机的 GNU 工具链下会调 dlltool 失败（规格书 §7.1 / 风险 R16）。
 # 装好 MSVC Build Tools 后可评估升级，届时只需改这一处。
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -87,6 +105,12 @@ windows = { version = "0.61", features = [
 
 # 剪贴板 PNG 补写（§9.5）。纯 Rust，无外部 C 依赖。
 png = "0.18"
+
+# SYS-08 `--pin <file>`：原生文件对话框与图片解码（默认关闭全部格式，只开 PNG/JPG）。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# M6：把版本信息与原创图标嵌进 exe（§10.2）。
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"

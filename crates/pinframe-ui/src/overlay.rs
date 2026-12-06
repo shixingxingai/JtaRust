@@ -17,6 +17,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use egui::{Color32, FontId, Rect, TextureOptions, pos2, vec2};
 use pinframe_platform::CapturedFrame;
+use raw_window_handle::HasWindowHandle;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -24,14 +25,50 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowLevel};
 
+use pinframe_core::annotation::{
+    AnnotationDoc, Shape, ShapeKind, ShapeStyle, Tool, apply_pixel_effects, shape_from_drag,
+    text_bounds,
+};
 use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
 
+/// 色值复制回调：平台能力由 app 注入。
+pub type TextSink = Arc<dyn Fn(&str) + Send + Sync>;
+/// IME 候选框定位回调（物理像素）。CLI 没有窗口句柄时用它兜底。
+pub type ImeSink = Arc<dyn Fn(i32, i32) + Send + Sync>;
+
+/// 覆盖层窗口的平台侧钩子。
+///
+/// UI 不碰原生句柄：创建窗口后把 `RawWindowHandle` 交给 app，
+/// 由 app 用 `pinframe-win` 绑成 `WinWindow`，IME 定位再回调过来。
+pub trait OverlayWindowHost: Send + Sync {
+    fn attach(&self, handle: raw_window_handle::RawWindowHandle)
+    -> std::result::Result<(), String>;
+    fn set_ime_position(&self, x: i32, y: i32);
+}
+
 /// 覆盖层可配置项。字体为空时用英文标签，不让中文变豆腐块。
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Default)]
 pub struct OverlayOptions {
     /// TrueType 字体字节（`pinframe-app` 从系统字体读取）。
     /// 用 `Arc` 是为了多帧共享一份 10 MB 的字体，不重复拷贝。
     pub font: Option<Arc<[u8]>>,
+    /// 标注默认样式（§9.6 `[annotate]`）。
+    pub color: [u8; 3],
+    pub width: u32,
+    /// `C` 复制色值：平台能力由 app 注入，UI 不直接碰剪贴板。
+    pub copy_text: Option<TextSink>,
+    /// IME 候选框定位（R1 的降级方案，§7.3 `WindowExt::set_ime_position`）。
+    pub ime_position: Option<ImeSink>,
+    /// 平台窗口钩子：绑定句柄 + 把 IME 候选框挪到文字图元旁（ANN-03）。
+    pub host: Option<Arc<dyn OverlayWindowHost>>,
+}
+
+impl OverlayOptions {
+    pub fn with_style(mut self, color: [u8; 3], width: u32) -> Self {
+        self.color = color;
+        self.width = width;
+        self
+    }
 }
 
 /// 覆盖层要的一块冻结帧。宽高与 origin 都是 `ScreenSpace` 物理像素。
@@ -93,14 +130,23 @@ impl From<CapturedFrame> for FrozenFrame {
     }
 }
 
-/// 一次覆盖层的结局。矩形都是 `ScreenSpace`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 一次覆盖层的产出：选区 + 该次标注的矢量文档。矩形都是 `ScreenSpace`。
+#[derive(Debug, Clone)]
+pub struct CaptureResult {
+    pub rect: PhysicalRect,
+    pub doc: AnnotationDoc,
+}
+
+/// 一次覆盖层的结局。
+#[derive(Debug, Clone)]
 pub enum Outcome {
     Cancelled,
     /// 复制到剪贴板。
-    Selected(PhysicalRect),
+    Selected(CaptureResult),
     /// 另存为（OUT-02）：由调用方决定目录与编码格式。
-    Save(PhysicalRect),
+    Save(CaptureResult),
+    /// 直接贴图（PIN-02，Ctrl+T）：调用方负责光栅化并创建贴图窗口。
+    Pin(CaptureResult),
 }
 
 /// 未选区压暗：黑色 55% 不透明度等价于原亮度 45%（§9.2）。
@@ -116,7 +162,7 @@ const LABEL_BG: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 180);
 const LABEL_FONT_SIZE: f32 = 13.0;
 const TOOLBAR_MARGIN: i32 = 8;
 /// 工具栏估算尺寸（逻辑点）。实际尺寸由 egui 布局决定，定位用估算值 + 之后钳制。
-const TOOLBAR_ESTIMATE: (f32, f32) = (210.0, 36.0);
+const TOOLBAR_ESTIMATE: (f32, f32) = (520.0, 82.0);
 /// 放大镜：光标周围 15×15 像素、8× 放大（§9.2 的 8×8 邻域放大 8× 的落地版）。
 const MAG_HALF: i32 = 7;
 const MAG_SCALE: i32 = 8;
@@ -125,14 +171,14 @@ const MAG_SPAN: i32 = (MAG_HALF * 2 + 1) * MAG_SCALE;
 
 /// 进程级 GPU 上下文。适配器枚举实测 260~270 ms（DX12），绝不能落在热键路径上：
 /// GUI 启动时 `prewarm_gpu()`，第一次截图直接复用（§9.1 的预创建思路）。
-struct GpuContext {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+pub(crate) struct GpuContext {
+    pub(crate) instance: wgpu::Instance,
+    pub(crate) adapter: wgpu::Adapter,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
 }
 
-fn shared_gpu() -> Option<&'static GpuContext> {
+pub(crate) fn shared_gpu() -> Option<&'static GpuContext> {
     static GPU: std::sync::OnceLock<Option<GpuContext>> = std::sync::OnceLock::new();
     GPU.get_or_init(|| {
         let started = std::time::Instant::now();
@@ -183,55 +229,97 @@ pub fn prewarm_gpu() {
     }
 }
 
+/// CLI 一次性进程用：自带一个事件循环跑完就退出。
+///
+/// GUI 常驻进程不要走这里——它必须复用 `hub` 的主事件循环（winit 每进程只允许一个，
+/// 且 Windows 上必须在主线程创建）。
 pub fn run(frame: FrozenFrame, options: OverlayOptions) -> Result<Outcome> {
-    let width = NonZeroU32::new(frame.width).context("冻结帧宽度为 0")?;
-    let height = NonZeroU32::new(frame.height).context("冻结帧高度为 0")?;
-
     let event_loop = EventLoop::new().context("创建覆盖层事件循环失败")?;
     event_loop.set_control_flow(ControlFlow::Wait);
-
-    let autoselect = std::env::var("PINFRAME_OVERLAY_AUTOSELECT")
-        .ok()
-        .and_then(|spec| parse_autoselect(&spec, frame.bounds()));
-
-    let mut app = Overlay {
-        frame,
-        options,
-        size: (width, height),
-        window: None,
-        surface: None,
-        device: None,
-        queue: None,
-        config: None,
-        renderer: None,
-        egui: egui::Context::default(),
-        egui_state: None,
-        texture: None,
-        cursor: (0, 0),
-        selection: None,
-        drag: None,
-        last_click: None,
-        modifiers: winit::keyboard::ModifiersState::empty(),
-        outcome: None,
-        autoselect,
-        autosave: std::env::var_os("PINFRAME_OVERLAY_AUTOSAVE").is_some(),
-        opened: std::time::Instant::now(),
-        first_frame_logged: false,
-        hold: std::time::Duration::from_millis(
-            std::env::var("PINFRAME_OVERLAY_HOLD_MS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0),
-        ),
-    };
-
+    let mut app = Overlay::new(frame, options)?;
     event_loop
         .run_app(&mut app)
         .context("覆盖层事件循环异常退出")?;
     Ok(app.outcome.unwrap_or(Outcome::Cancelled))
 }
 
-struct Overlay {
+impl Overlay {
+    pub(crate) fn new(frame: FrozenFrame, options: OverlayOptions) -> Result<Self> {
+        let width = NonZeroU32::new(frame.width).context("冻结帧宽度为 0")?;
+        let height = NonZeroU32::new(frame.height).context("冻结帧高度为 0")?;
+
+        let autoselect = std::env::var("PINFRAME_OVERLAY_AUTOSELECT")
+            .ok()
+            .and_then(|spec| parse_autoselect(&spec, frame.bounds()));
+
+        let style = ShapeStyle::new(options.color, options.width.max(1));
+        let mut app = Overlay {
+            frame,
+            options,
+            size: (width, height),
+            window: None,
+            surface: None,
+            device: None,
+            queue: None,
+            config: None,
+            renderer: None,
+            egui: egui::Context::default(),
+            egui_state: None,
+            texture: None,
+            preview_texture: None,
+            preview_version: 0,
+            cursor: (0, 0),
+            selection: None,
+            drag: None,
+            armed_tool: None,
+            doc: AnnotationDoc::new(),
+            doc_version: 0,
+            style,
+            draw: None,
+            text_editor: None,
+            last_click: None,
+            modifiers: winit::keyboard::ModifiersState::empty(),
+            outcome: None,
+            autoselect,
+            autosave: std::env::var_os("PINFRAME_OVERLAY_AUTOSAVE").is_some(),
+            opened: std::time::Instant::now(),
+            first_frame_logged: false,
+            hold: std::time::Duration::from_millis(
+                std::env::var("PINFRAME_OVERLAY_HOLD_MS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+            ),
+        };
+
+        // 无人值守验收钩子：自动往选区里放两个图元（矢量 + 马赛克），
+        // 用来确认「覆盖层标注 → CPU 光栅化 → 剪贴板/落盘」整条链路。
+        if std::env::var_os("PINFRAME_OVERLAY_AUTOANNOTATE").is_some()
+            && let Some(rect) = app.autoselect
+            && let Some(inner) = rect.inset(8)
+        {
+            let style = ShapeStyle::new([0xFF, 0x00, 0x00], 4);
+            app.doc.add(Shape {
+                id: pinframe_core::annotation::ShapeId(0),
+                kind: ShapeKind::Rect,
+                style,
+                bounds: inner,
+            });
+            if let Some(small) = inner.inset(16) {
+                app.doc.add(Shape {
+                    id: pinframe_core::annotation::ShapeId(0),
+                    kind: ShapeKind::Mosaic { block: 8 },
+                    style,
+                    bounds: small,
+                });
+            }
+            app.doc_version = 1;
+        }
+        Ok(app)
+    }
+}
+
+pub(crate) struct Overlay {
     frame: FrozenFrame,
     options: OverlayOptions,
     size: (NonZeroU32, NonZeroU32),
@@ -244,9 +332,19 @@ struct Overlay {
     egui: egui::Context,
     egui_state: Option<egui_winit::State>,
     texture: Option<egui::TextureHandle>,
+    /// 马赛克/模糊预览纹理：与导出共用 `pinframe_core::annotation` 的像素函数。
+    preview_texture: Option<egui::TextureHandle>,
+    preview_version: u64,
     cursor: (i32, i32),
     selection: Option<PhysicalRect>,
     drag: Option<Drag>,
+    /// 当前挂载的标注工具；`None` 时保留 M2 的选区拖动行为。
+    armed_tool: Option<Tool>,
+    doc: AnnotationDoc,
+    doc_version: u64,
+    style: ShapeStyle,
+    draw: Option<DrawShape>,
+    text_editor: Option<TextEditor>,
     /// 双击判定（时间 + 位置），只在选区内点击时用。
     last_click: Option<(std::time::Instant, (i32, i32))>,
     modifiers: winit::keyboard::ModifiersState,
@@ -261,10 +359,15 @@ struct Overlay {
     hold: std::time::Duration,
 }
 
-impl ApplicationHandler for Overlay {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+impl Overlay {
+    pub(crate) fn window_id(&self) -> Option<winit::window::WindowId> {
+        self.window.as_ref().map(|window| window.id())
+    }
+
+    /// 创建覆盖层窗口并初始化 GPU。失败交给调用方转成托盘提示。
+    pub(crate) fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         if self.window.is_some() {
-            return;
+            return Ok(());
         }
 
         let attributes = Window::default_attributes()
@@ -279,38 +382,32 @@ impl ApplicationHandler for Overlay {
             ))
             .with_inner_size(PhysicalSize::new(self.frame.width, self.frame.height));
 
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Arc::new(window),
-            Err(err) => {
-                tracing::error!(%err, "创建覆盖层窗口失败");
-                event_loop.exit();
-                return;
-            }
-        };
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .context("创建覆盖层窗口失败")?,
+        );
         window.set_cursor(CursorIcon::Crosshair);
         window.set_cursor_visible(true);
-
-        if let Err(err) = self.init_gpu(&window) {
-            tracing::error!(%err, "初始化覆盖层 GPU 失败");
-            event_loop.exit();
-            return;
+        if let Some(host) = self.options.host.as_ref()
+            && let Ok(handle) = window.window_handle()
+            && let Err(err) = host.attach(handle.as_raw())
+        {
+            tracing::debug!(%err, "覆盖层窗口句柄绑定失败（IME 定位不可用）");
         }
-
+        self.init_gpu(&window)?;
         self.window = Some(window.clone());
         window.request_redraw();
+        Ok(())
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: winit::window::WindowId,
-        event: WindowEvent,
-    ) {
+    /// 处理一个窗口事件；返回 `true` 表示本次截图已有结局（`outcome` 非空）。
+    pub(crate) fn handle_event(&mut self, event: WindowEvent) -> bool {
         // egui 先吃事件：点在工具栏上时不能再当成「拉选区」。
         let consumed = self.forward_to_egui(&event);
 
         match event {
-            WindowEvent::CloseRequested => self.finish(event_loop, Outcome::Cancelled),
+            WindowEvent::CloseRequested => self.finish(Outcome::Cancelled),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 self.resize(size.width, size.height);
             }
@@ -318,19 +415,19 @@ impl ApplicationHandler for Overlay {
                 // 先画，再判断自动选区——顺序反了会让调试用的停留期显示一片白。
                 self.render();
 
-                if self.outcome.is_some() {
-                    event_loop.exit();
-                    return;
-                }
                 if let Some(rect) = self.autoselect {
                     if self.opened.elapsed() >= self.hold {
                         self.autoselect = None;
-                        let outcome = if self.autosave {
-                            Outcome::Save(rect)
-                        } else {
-                            Outcome::Selected(rect)
+                        let result = CaptureResult {
+                            rect,
+                            doc: self.doc.clone(),
                         };
-                        self.finish(event_loop, outcome);
+                        let outcome = if self.autosave {
+                            Outcome::Save(result)
+                        } else {
+                            Outcome::Selected(result)
+                        };
+                        self.finish(outcome);
                     } else {
                         self.request_redraw();
                     }
@@ -344,6 +441,14 @@ impl ApplicationHandler for Overlay {
                     clamp(position.x.round() as i64, self.frame.width),
                     clamp(position.y.round() as i64, self.frame.height),
                 );
+                if let Some(draw) = self.draw.as_mut() {
+                    // 画笔/荧光笔采样去抖：距离不足 2px 不追加，避免折线抖动。
+                    let last = draw.points.last().copied().unwrap_or(PhysicalPoint::ORIGIN);
+                    let current = PhysicalPoint::new(self.cursor.0, self.cursor.1);
+                    if (last.x - current.x).abs() + (last.y - current.y).abs() >= 2 {
+                        draw.points.push(current);
+                    }
+                }
                 match self.drag {
                     Some(Drag::Create { anchor }) => {
                         self.selection = Some(rect_from_drag(anchor, self.cursor, self.size));
@@ -357,12 +462,59 @@ impl ApplicationHandler for Overlay {
                     }
                     None => {}
                 }
+                if self.text_editor.is_some() {
+                    self.move_ime();
+                }
+                self.request_redraw();
+            }
+            WindowEvent::Ime(ime) => {
+                // winit/egui 会处理候选框文本；这里只把输入法候选框挪到当前文字图元旁（R1）。
+                self.move_ime();
+                let _ = ime;
                 self.request_redraw();
             }
             WindowEvent::MouseInput { state, button, .. } if !consumed => {
                 let point = self.cursor;
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
+                        if self.text_editor.take().is_some() {
+                            // 点编辑器外即提交文字图元。
+                            self.commit_text_editor();
+                            self.request_redraw();
+                            return false;
+                        }
+                        if let Some(tool) = self.armed_tool {
+                            match tool {
+                                Tool::Eraser => {
+                                    if let Some(id) =
+                                        self.doc.hit_test(PhysicalPoint::new(point.0, point.1), 4)
+                                        && self.doc.remove(id)
+                                    {
+                                        self.bump_doc_version();
+                                    }
+                                    return self.outcome.is_some();
+                                }
+                                Tool::Text => {
+                                    self.text_editor = Some(TextEditor {
+                                        origin: point,
+                                        value: String::new(),
+                                    });
+                                    if let Some(host) = self.options.host.as_ref() {
+                                        host.set_ime_position(point.0, point.1);
+                                    }
+                                    self.request_redraw();
+                                    return self.outcome.is_some();
+                                }
+                                _ => {
+                                    self.draw = Some(DrawShape {
+                                        tool,
+                                        start: point,
+                                        points: vec![PhysicalPoint::new(point.0, point.1)],
+                                    });
+                                    return self.outcome.is_some();
+                                }
+                            }
+                        }
                         let inside = self.selection.is_some_and(|rect| {
                             rect.contains(PhysicalPoint::new(point.0, point.1))
                         });
@@ -375,10 +527,8 @@ impl ApplicationHandler for Overlay {
                             });
                             self.last_click = Some((now, point));
                             if double {
-                                if let Some(rect) = self.selection_screen() {
-                                    self.finish(event_loop, Outcome::Selected(rect));
-                                }
-                                return;
+                                self.finish_with(self.selection_screen(), Outcome::Selected);
+                                return self.outcome.is_some();
                             }
                             self.drag = Some(Drag::Move { grab: point });
                         } else {
@@ -387,69 +537,120 @@ impl ApplicationHandler for Overlay {
                         }
                     }
                     (MouseButton::Left, ElementState::Released) => {
+                        if self
+                            .draw
+                            .take()
+                            .is_some_and(|draw| self.finish_draw(draw, point))
+                        {
+                            self.bump_doc_version();
+                        }
                         // 松手只结束拖拽：选区留着让用户微调，Enter / 双击才提交（§4.4）。
                         if matches!(self.drag, Some(Drag::Create { .. })) {
                             let tiny = self
                                 .selection
                                 .is_none_or(|rect| rect.width < 2 || rect.height < 2);
                             if tiny {
-                                self.finish(event_loop, Outcome::Cancelled);
-                                return;
+                                self.finish(Outcome::Cancelled);
+                                return self.outcome.is_some();
                             }
                         }
                         self.drag = None;
                     }
                     (MouseButton::Right, ElementState::Pressed) => {
-                        self.finish(event_loop, Outcome::Cancelled);
+                        if self.armed_tool.is_some() {
+                            self.armed_tool = None;
+                            self.draw = None;
+                            self.request_redraw();
+                        } else {
+                            self.finish(Outcome::Cancelled);
+                        }
                     }
                     _ => {}
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } if !consumed => {
+            WindowEvent::KeyboardInput { event, .. } if !consumed || self.text_editor.is_some() => {
                 let pressed = event.state.is_pressed();
                 let shift = self.modifiers.shift_key();
                 let control = self.modifiers.control_key();
                 let step = if shift { 10 } else { 1 };
+
+                // 文字编辑态：单字母与 Ctrl+A 一律让位给输入（§5.6 冲突规则）。
+                if self.text_editor.is_some() {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Escape) if pressed => {
+                            self.text_editor = None;
+                            self.request_redraw();
+                        }
+                        Key::Named(NamedKey::Enter) if pressed => {
+                            self.commit_text_editor();
+                            self.request_redraw();
+                        }
+                        _ => {}
+                    }
+                    return self.outcome.is_some();
+                }
+
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) if pressed => {
-                        self.finish(event_loop, Outcome::Cancelled);
+                        if !self.doc.is_empty() {
+                            // §4.4：Esc 整批丢弃标注（一次），保留选区回到框选。
+                            self.doc.clear();
+                            self.bump_doc_version();
+                            self.armed_tool = None;
+                            self.draw = None;
+                            self.request_redraw();
+                        } else {
+                            self.finish(Outcome::Cancelled);
+                        }
                     }
                     Key::Named(NamedKey::Enter) if pressed => {
-                        if let Some(rect) = self.selection_screen() {
-                            self.finish(event_loop, Outcome::Selected(rect));
-                        }
+                        self.finish_with(self.selection_screen(), Outcome::Selected);
                     }
                     Key::Named(NamedKey::Space) => {
                         // 空格按住拖动整块选区（§5.6 / CAP-04）。
                         if pressed {
-                            if self.selection.is_some() {
+                            if self.selection.is_some() && self.armed_tool.is_none() {
                                 self.drag = Some(Drag::Move { grab: self.cursor });
                             }
                         } else if matches!(self.drag, Some(Drag::Move { .. })) {
                             self.drag = None;
                         }
                     }
-                    Key::Named(NamedKey::ArrowLeft) if pressed => self.move_selection(-step, 0),
-                    Key::Named(NamedKey::ArrowRight) if pressed => self.move_selection(step, 0),
-                    Key::Named(NamedKey::ArrowUp) if pressed => self.move_selection(0, -step),
-                    Key::Named(NamedKey::ArrowDown) if pressed => self.move_selection(0, step),
+                    Key::Named(NamedKey::ArrowLeft) if pressed && self.armed_tool.is_none() => {
+                        self.move_selection(-step, 0)
+                    }
+                    Key::Named(NamedKey::ArrowRight) if pressed && self.armed_tool.is_none() => {
+                        self.move_selection(step, 0)
+                    }
+                    Key::Named(NamedKey::ArrowUp) if pressed && self.armed_tool.is_none() => {
+                        self.move_selection(0, -step)
+                    }
+                    Key::Named(NamedKey::ArrowDown) if pressed && self.armed_tool.is_none() => {
+                        self.move_selection(0, step)
+                    }
                     Key::Character(text) if pressed && control => {
                         let text = text.to_ascii_lowercase();
                         match text.as_str() {
-                            // Ctrl+C 与 Enter 等价（§5.6）。
-                            "c" => {
-                                if let Some(rect) = self.selection_screen() {
-                                    self.finish(event_loop, Outcome::Selected(rect));
+                            "z" => {
+                                if self.doc.undo() {
+                                    self.bump_doc_version();
                                 }
                             }
-                            // Ctrl+S 另存为（OUT-02）。
-                            "s" => {
-                                if let Some(rect) = self.selection_screen() {
-                                    self.finish(event_loop, Outcome::Save(rect));
+                            "y" => {
+                                if self.doc.redo() {
+                                    self.bump_doc_version();
                                 }
+                            }
+                            "c" => {
+                                self.finish_with(self.selection_screen(), Outcome::Selected);
+                            }
+                            "s" => {
+                                self.finish_with(self.selection_screen(), Outcome::Save);
+                            }
+                            "t" => {
+                                self.finish_with(self.selection_screen(), Outcome::Pin);
                             }
                             "a" if shift => self.select_monitor(),
-                            // Ctrl+A：整个虚拟桌面（CAP-06 的等价入口）。
                             "a" => {
                                 self.selection = Some(PhysicalRect::new(
                                     0,
@@ -462,23 +663,85 @@ impl ApplicationHandler for Overlay {
                         }
                         self.request_redraw();
                     }
+                    Key::Character(text) if pressed && text.chars().count() == 1 => {
+                        let key = text.chars().next().unwrap_or('\0');
+                        match key {
+                            '[' => {
+                                self.style.width = self.style.width.saturating_sub(1).max(1);
+                            }
+                            ']' => {
+                                self.style.width = (self.style.width + 1).min(20);
+                            }
+                            'c' => {
+                                if let (Some(color), Some(callback)) = (
+                                    self.frame.pixel_at(self.cursor.0, self.cursor.1),
+                                    self.options.copy_text.as_ref(),
+                                ) {
+                                    callback(&format!(
+                                        "#{:02X}{:02X}{:02X}",
+                                        color.r(),
+                                        color.g(),
+                                        color.b()
+                                    ));
+                                }
+                            }
+                            _ => {
+                                self.armed_tool = Tool::from_key(key);
+                                self.draw = None;
+                            }
+                        }
+                        self.request_redraw();
+                    }
                     _ => {}
                 }
             }
             _ => {}
         }
+        self.outcome.is_some()
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    /// 返回 `true` 表示覆盖层已结束，调用方可以取 outcome 并销毁窗口。
+    pub(crate) fn tick(&mut self) -> bool {
         if self.outcome.is_some() {
-            event_loop.exit();
-            return;
+            return true;
         }
         // 只在 egui 真的要下一帧时重绘（悬停动画等），别把覆盖层做成 60fps 常亮。
         if self.egui.has_requested_repaint()
             && let Some(window) = self.window.as_ref()
         {
             window.request_redraw();
+        }
+        false
+    }
+
+    pub(crate) fn take_outcome(&mut self) -> Outcome {
+        self.outcome.take().unwrap_or(Outcome::Cancelled)
+    }
+}
+
+/// CLI 一次性进程的适配器：把 view 的方法包成 winit 回调，结束时退出循环。
+impl ApplicationHandler for Overlay {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if let Err(err) = self.open(event_loop) {
+            tracing::error!(%err, "初始化覆盖层失败");
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        if self.handle_event(event) {
+            event_loop.exit();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.tick() {
+            event_loop.exit();
         }
     }
 }
@@ -570,14 +833,11 @@ impl Overlay {
         let phase = std::time::Instant::now();
         self.install_fonts();
         let fonts_ms = phase.elapsed().as_millis() as u64;
-        let phase = std::time::Instant::now();
-        self.upload_frame_texture()?;
         tracing::debug!(
             prepare_ms,
             setup_ms,
             fonts_ms,
-            texture_ms = phase.elapsed().as_millis() as u64,
-            "覆盖层 GPU 初始化分阶段"
+            "覆盖层 GPU 初始化分阶段（纹理在首帧上传）"
         );
         Ok(())
     }
@@ -601,13 +861,15 @@ impl Overlay {
         self.egui.set_fonts(fonts);
     }
 
-    fn upload_frame_texture(&mut self) -> Result<()> {
+    /// 必须在 `ctx.run()` 之后调用：`max_texture_side` 来自当帧 RawInput，
+    /// 提前上传 2560×1440 纹理会被 egui 的默认值 2048 拒绝。
+    fn upload_frame_texture(&mut self, ctx: &egui::Context) {
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [self.frame.width as usize, self.frame.height as usize],
             &self.frame.rgba,
         );
         // 放大镜要最近的像素，不能插值；缩小时用线性避免摩尔纹。
-        self.texture = Some(self.egui.load_texture(
+        self.texture = Some(ctx.load_texture(
             "pinframe-frozen",
             image,
             TextureOptions {
@@ -616,7 +878,6 @@ impl Overlay {
                 ..Default::default()
             },
         ));
-        Ok(())
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -681,15 +942,148 @@ impl Overlay {
         ))
     }
 
+    /// 把输入法候选框挪到当前光标/文字图元（物理像素）。
+    fn move_ime(&self) {
+        if let Some(host) = self.options.host.as_ref() {
+            host.set_ime_position(self.cursor.0, self.cursor.1);
+        }
+        if let Some(callback) = self.options.ime_position.as_ref() {
+            callback(self.cursor.0, self.cursor.1);
+        }
+    }
+
     fn request_redraw(&self) {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
     }
 
-    fn finish(&mut self, event_loop: &ActiveEventLoop, outcome: Outcome) {
+    fn finish(&mut self, outcome: Outcome) {
         self.outcome = Some(outcome);
-        event_loop.exit();
+    }
+
+    /// 用当前选区 + 标注包一个产出；没有选区时什么也不做。
+    fn finish_with(&mut self, rect: Option<PhysicalRect>, wrap: fn(CaptureResult) -> Outcome) {
+        let Some(rect) = rect else { return };
+        self.outcome = Some(wrap(CaptureResult {
+            rect,
+            doc: self.doc.clone(),
+        }));
+    }
+
+    fn bump_doc_version(&mut self) {
+        self.doc_version = self.doc_version.wrapping_add(1);
+        self.request_redraw();
+    }
+
+    fn finish_draw(&mut self, draw: DrawShape, end: (i32, i32)) -> bool {
+        let start = PhysicalPoint::new(draw.start.0, draw.start.1);
+        let end_point = PhysicalPoint::new(end.0, end.1);
+        let step = self.doc.numbering() + 1;
+        let font = self.options.font.as_deref();
+        let mut shape = if matches!(draw.tool, Tool::Pen | Tool::Highlighter) {
+            let points = if draw.points.len() == 1 {
+                vec![start, end_point]
+            } else {
+                draw.points.clone()
+            };
+            let bounds = points_bounds(&points, self.style.width);
+            Shape {
+                id: pinframe_core::annotation::ShapeId(0),
+                kind: if draw.tool == Tool::Pen {
+                    ShapeKind::Pen(points)
+                } else {
+                    ShapeKind::Highlighter(points)
+                },
+                style: ShapeStyle {
+                    alpha: if draw.tool == Tool::Highlighter {
+                        110
+                    } else {
+                        self.style.alpha
+                    },
+                    ..self.style
+                },
+                bounds,
+            }
+        } else {
+            match shape_from_drag(draw.tool, start, end_point, self.style, step, font, None) {
+                Some(shape) => shape,
+                None => return false,
+            }
+        };
+        // 像素级图元默认覆盖一个直观的区域，单笔点击也有块可见。
+        if shape.bounds.is_empty() {
+            return false;
+        }
+        shape.bounds = shape
+            .bounds
+            .intersection(self.frame.bounds())
+            .unwrap_or(shape.bounds);
+        self.doc.add(shape);
+        true
+    }
+
+    fn commit_text_editor(&mut self) {
+        let Some(editor) = self.text_editor.take() else {
+            return;
+        };
+        let font = self.options.font.as_deref();
+        let size = text_bounds(font, &editor.value, 18.0);
+        let shape = Shape {
+            id: pinframe_core::annotation::ShapeId(0),
+            kind: ShapeKind::Text {
+                content: editor.value,
+                font_size: 18.0,
+            },
+            style: self.style,
+            bounds: PhysicalRect::new(
+                editor.origin.0,
+                editor.origin.1,
+                size.0.max(1),
+                size.1.max(1),
+            ),
+        };
+        if !shape.bounds.is_empty() {
+            self.doc.add(shape);
+            self.bump_doc_version();
+        }
+    }
+
+    /// 马赛克/模糊的预览走与导出相同的 core 像素函数；文档没变就不重传纹理。
+    fn sync_preview_texture(&mut self, ctx: &egui::Context) {
+        if self.doc_version == self.preview_version {
+            return;
+        }
+        self.preview_version = self.doc_version;
+        let pixel_shapes = self.doc.shapes().iter().any(|shape| {
+            matches!(
+                shape.kind,
+                ShapeKind::Mosaic { .. } | ShapeKind::Blur { .. }
+            )
+        });
+        if !pixel_shapes {
+            self.preview_texture = None;
+            return;
+        }
+        let rgba = apply_pixel_effects(
+            self.frame.rgba.to_vec(),
+            self.frame.width,
+            self.frame.height,
+            &self.doc,
+        );
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [self.frame.width as usize, self.frame.height as usize],
+            &rgba,
+        );
+        self.preview_texture = Some(ctx.load_texture(
+            "pinframe-annotated-preview",
+            image,
+            egui::TextureOptions {
+                magnification: egui::TextureFilter::Nearest,
+                minification: egui::TextureFilter::Linear,
+                ..Default::default()
+            },
+        ));
     }
 
     // ── 渲染 ─────────────────────────────────────────────────────────────
@@ -782,6 +1176,10 @@ impl Overlay {
 
     /// egui 绘制：图像 → 压暗 → 选区 → 准星 → 放大镜 → 标签 → 工具栏。
     fn paint(&mut self, ctx: &egui::Context) {
+        if self.texture.is_none() {
+            self.upload_frame_texture(ctx);
+        }
+        self.sync_preview_texture(ctx);
         let ppp = ctx.pixels_per_point();
         let to_pt = |value: f32| value / ppp;
         let frame_w = self.frame.width as f32 / ppp;
@@ -800,7 +1198,7 @@ impl Overlay {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let painter = ui.painter().clone();
-                if let Some(texture) = self.texture.as_ref() {
+                if let Some(texture) = self.preview_texture.as_ref().or(self.texture.as_ref()) {
                     painter.image(
                         texture.id(),
                         screen,
@@ -833,6 +1231,36 @@ impl Overlay {
                     }
                     None => {
                         painter.rect_filled(screen, 0.0, dim);
+                    }
+                }
+
+                for shape in self.doc.shapes() {
+                    paint_shape(&painter, shape, ppp);
+                }
+                if let Some(draw) = self.draw.as_ref() {
+                    let end = PhysicalPoint::new(self.cursor.0, self.cursor.1);
+                    if let Some(shape) = shape_from_drag(
+                        draw.tool,
+                        PhysicalPoint::new(draw.start.0, draw.start.1),
+                        end,
+                        self.style,
+                        self.doc.numbering() + 1,
+                        self.options.font.as_deref(),
+                        None,
+                    ) {
+                        paint_shape(&painter, &shape, ppp);
+                    } else if matches!(draw.tool, Tool::Pen | Tool::Highlighter) {
+                        let preview = Shape {
+                            id: pinframe_core::annotation::ShapeId(0),
+                            kind: if draw.tool == Tool::Pen {
+                                ShapeKind::Pen(draw.points.clone())
+                            } else {
+                                ShapeKind::Highlighter(draw.points.clone())
+                            },
+                            style: self.style,
+                            bounds: points_bounds(&draw.points, self.style.width),
+                        };
+                        paint_shape(&painter, &preview, ppp);
                     }
                 }
 
@@ -1000,7 +1428,14 @@ impl Overlay {
         );
 
         let zh = self.options.font.is_some();
+        let doc = self.doc.clone();
+        let armed = self.armed_tool;
+        let style = self.style;
         let mut action: Option<Outcome> = None;
+        let mut next_tool: Option<Option<Tool>> = None;
+        let mut next_style: Option<ShapeStyle> = None;
+        let mut width = style.width;
+
         egui::Area::new(egui::Id::new("pinframe-toolbar"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
@@ -1009,6 +1444,71 @@ impl Overlay {
                     .inner_margin(egui::Margin::symmetric(6, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let select_label = if zh { "选择" } else { "Select" };
+                            if ui.selectable_label(armed.is_none(), select_label).clicked() {
+                                next_tool = Some(None);
+                            }
+                            for tool in [
+                                Tool::Rect,
+                                Tool::Ellipse,
+                                Tool::Line,
+                                Tool::Arrow,
+                                Tool::Pen,
+                                Tool::Highlighter,
+                                Tool::Text,
+                                Tool::Step,
+                                Tool::Mosaic,
+                                Tool::Blur,
+                                Tool::Eraser,
+                            ] {
+                                let label = format!(
+                                    "{} {}",
+                                    tool.key().to_ascii_uppercase(),
+                                    if zh { tool.label_zh() } else { tool.label_en() }
+                                );
+                                if ui.selectable_label(armed == Some(tool), label).clicked() {
+                                    next_tool = Some(Some(tool));
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            for color in [
+                                [0xFF, 0x3B, 0x30],
+                                [0x00, 0x7A, 0xFF],
+                                [0x34, 0xC7, 0x59],
+                                [0xFF, 0xCC, 0x00],
+                                [0x00, 0x00, 0x00],
+                                [0xFF, 0xFF, 0xFF],
+                            ] {
+                                let fill = Color32::from_rgb(color[0], color[1], color[2]);
+                                let (rect, response) =
+                                    ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::click());
+                                ui.painter().rect_filled(rect, 3.0, fill);
+                                if style.color == color {
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        3.0,
+                                        egui::Stroke::new(2.0_f32, Color32::WHITE),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if response.clicked() {
+                                    let mut updated = style;
+                                    updated.color = color;
+                                    next_style = Some(updated);
+                                }
+                            }
+                            ui.add(egui::Slider::new(&mut width, 1..=20).text(if zh {
+                                "线宽"
+                            } else {
+                                "Width"
+                            }));
+                        });
+                        ui.horizontal(|ui| {
+                            let result = CaptureResult {
+                                rect: screen_rect,
+                                doc: doc.clone(),
+                            };
                             if ui
                                 .button(if zh { "复制" } else { "Copy" })
                                 .on_hover_text(if zh {
@@ -1018,7 +1518,7 @@ impl Overlay {
                                 })
                                 .clicked()
                             {
-                                action = Some(Outcome::Selected(screen_rect));
+                                action = Some(Outcome::Selected(result.clone()));
                             }
                             if ui
                                 .button(if zh { "保存" } else { "Save" })
@@ -1029,7 +1529,18 @@ impl Overlay {
                                 })
                                 .clicked()
                             {
-                                action = Some(Outcome::Save(screen_rect));
+                                action = Some(Outcome::Save(result.clone()));
+                            }
+                            if ui
+                                .button(if zh { "贴图" } else { "Pin" })
+                                .on_hover_text(if zh {
+                                    "贴到屏幕（Ctrl+T）"
+                                } else {
+                                    "Pin to screen (Ctrl+T)"
+                                })
+                                .clicked()
+                            {
+                                action = Some(Outcome::Pin(result));
                             }
                             if ui
                                 .button(if zh { "取消" } else { "Cancel" })
@@ -1046,6 +1557,15 @@ impl Overlay {
                     });
             });
 
+        if let Some(tool) = next_tool {
+            self.armed_tool = tool;
+        }
+        if width != style.width {
+            next_style = Some(ShapeStyle { width, ..style });
+        }
+        if let Some(style) = next_style {
+            self.style = style;
+        }
         if let Some(action) = action {
             self.outcome = Some(action);
             if let Some(window) = self.window.as_ref() {
@@ -1053,6 +1573,162 @@ impl Overlay {
                 window.request_redraw();
             }
         }
+        self.paint_text_editor(ctx, ppp);
+    }
+
+    /// 文字图元的行内编辑框（egui `TextEdit` + winit IME 事件）。
+    fn paint_text_editor(&mut self, ctx: &egui::Context, ppp: f32) {
+        let Some(mut editor) = self.text_editor.take() else {
+            return;
+        };
+        let mut commit = false;
+        egui::Area::new(egui::Id::new("pinframe-text-editor"))
+            .fixed_pos(pos2(
+                editor.origin.0 as f32 / ppp,
+                editor.origin.1 as f32 / ppp,
+            ))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let response = ui.text_edit_singleline(&mut editor.value);
+                response.request_focus();
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+            });
+        if commit || editor.value.trim().is_empty() {
+            self.text_editor = None;
+            if commit {
+                let font = self.options.font.as_deref();
+                let size = text_bounds(font, &editor.value, 18.0);
+                let shape = Shape {
+                    id: pinframe_core::annotation::ShapeId(0),
+                    kind: ShapeKind::Text {
+                        content: editor.value,
+                        font_size: 18.0,
+                    },
+                    style: self.style,
+                    bounds: PhysicalRect::new(
+                        editor.origin.0,
+                        editor.origin.1,
+                        size.0.max(1),
+                        size.1.max(1),
+                    ),
+                };
+                self.doc.add(shape);
+                self.bump_doc_version();
+            }
+        } else {
+            self.text_editor = Some(editor);
+        }
+    }
+}
+
+/// 折线包围盒（含半个线宽）。
+fn points_bounds(points: &[PhysicalPoint], width: u32) -> PhysicalRect {
+    let pad = (width / 2).max(1) as i32;
+    let left = points.iter().map(|p| p.x).min().unwrap_or(0) - pad;
+    let top = points.iter().map(|p| p.y).min().unwrap_or(0) - pad;
+    let right = points.iter().map(|p| p.x).max().unwrap_or(0) + pad;
+    let bottom = points.iter().map(|p| p.y).max().unwrap_or(0) + pad;
+    PhysicalRect::new(
+        left,
+        top,
+        (right - left).max(0) as u32,
+        (bottom - top).max(0) as u32,
+    )
+}
+
+fn shape_color(shape: &Shape) -> Color32 {
+    Color32::from_rgba_premultiplied(
+        shape.style.color[0],
+        shape.style.color[1],
+        shape.style.color[2],
+        shape.style.alpha,
+    )
+}
+
+/// egui 预览绘制。矢量参数与 `pinframe_core::annotation::render_annotations` 共用，
+/// 像素级效果走同源纹理（R15）。
+fn paint_shape(painter: &egui::Painter, shape: &Shape, ppp: f32) {
+    let to_pt = |v: f32| v / ppp;
+    let b = shape.bounds;
+    let left = to_pt(b.x as f32);
+    let top = to_pt(b.y as f32);
+    let right = to_pt((b.x + b.width as i32) as f32);
+    let bottom = to_pt((b.y + b.height as i32) as f32);
+    let stroke = egui::Stroke::new(
+        (shape.style.width.max(1) as f32 / ppp).max(0.5),
+        shape_color(shape),
+    );
+    let rect = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
+    match &shape.kind {
+        ShapeKind::Rect => {
+            painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
+        }
+        ShapeKind::Ellipse => {
+            painter.add(egui::Shape::ellipse_stroke(
+                rect.center(),
+                rect.size() * 0.5,
+                stroke,
+            ));
+        }
+        ShapeKind::Line | ShapeKind::Arrow => {
+            let pad = (shape.style.width / 2).max(1) as f32;
+            let a = pos2(to_pt(b.x as f32 + pad), to_pt(b.y as f32 + pad));
+            let c = pos2(
+                to_pt((b.x + b.width as i32) as f32 - pad),
+                to_pt((b.y + b.height as i32) as f32 - pad),
+            );
+            painter.line_segment([a, c], stroke);
+            if matches!(shape.kind, ShapeKind::Arrow) {
+                let dx = c.x - a.x;
+                let dy = c.y - a.y;
+                let len = dx.hypot(dy);
+                if len > 1.0 {
+                    let head = (6.0 + shape.style.width as f32 * 1.4).min(len * 0.4) / ppp;
+                    let wing = head * 0.45;
+                    let ux = dx / len;
+                    let uy = dy / len;
+                    let base = pos2(c.x - ux * head, c.y - uy * head);
+                    painter.line_segment([c, pos2(base.x - uy * wing, base.y + ux * wing)], stroke);
+                    painter.line_segment([c, pos2(base.x + uy * wing, base.y - ux * wing)], stroke);
+                }
+            }
+        }
+        ShapeKind::Pen(points) | ShapeKind::Highlighter(points) => {
+            let polyline: Vec<egui::Pos2> = points
+                .iter()
+                .map(|p| pos2(to_pt(p.x as f32), to_pt(p.y as f32)))
+                .collect();
+            if polyline.len() >= 2 {
+                painter.add(egui::Shape::line(polyline, stroke));
+            }
+        }
+        ShapeKind::Text { content, font_size } => {
+            painter.text(
+                pos2(left, top),
+                egui::Align2::LEFT_TOP,
+                content,
+                FontId::proportional(*font_size / ppp),
+                shape_color(shape),
+            );
+        }
+        ShapeKind::Step { index } => {
+            let radius = (shape.style.width.max(3) as f32 * 2.4) / ppp;
+            painter.circle_filled(
+                pos2(left + radius, top + radius),
+                radius,
+                shape_color(shape),
+            );
+            painter.text(
+                pos2(left + radius, top + radius),
+                egui::Align2::CENTER_CENTER,
+                index.to_string(),
+                FontId::proportional(radius * 1.2),
+                Color32::WHITE,
+            );
+        }
+        ShapeKind::Mosaic { .. } | ShapeKind::Blur { .. } => {}
     }
 }
 
@@ -1085,6 +1761,19 @@ enum Drag {
     Create { anchor: (i32, i32) },
     /// 在选区里按下（或按住空格），正在整块平移。
     Move { grab: (i32, i32) },
+}
+
+#[derive(Debug, Clone)]
+struct DrawShape {
+    tool: Tool,
+    start: (i32, i32),
+    points: Vec<PhysicalPoint>,
+}
+
+#[derive(Debug, Clone)]
+struct TextEditor {
+    origin: (i32, i32),
+    value: String,
 }
 
 /// 把矩形夹到帧内，尺寸不变（平移时用）。

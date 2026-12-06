@@ -10,7 +10,12 @@
 //!
 //! 句柄一律不外泄，上层只看到像素与坐标（§7.3）。
 
+pub mod system;
 mod wgc;
+pub mod window;
+
+pub use system::{WinAutostart, WinHotkeys, WinSingleInstance, WinTray, attach_console};
+pub use window::WinWindow;
 
 use std::sync::Once;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -77,6 +82,25 @@ pub fn system_cjk_font() -> Option<Arc<[u8]>> {
             })
     })
     .clone()
+}
+
+/// 当前光标位置（`Pointer` trait 的无状态便捷入口，给 M5 装配层用）。
+pub fn cursor_position() -> Option<PhysicalPoint> {
+    WinBackend::default().cursor_position().ok()
+}
+
+/// 光标所在显示器的 `ScreenSpace` 矩形（CAP-06 命令行等价入口）。
+pub fn cursor_monitor_bounds(monitors: &[MonitorInfo]) -> Option<PhysicalRect> {
+    let point = cursor_position()?;
+    monitors
+        .iter()
+        .find(|monitor| monitor.bounds().contains(point))
+        .map(|monitor| monitor.bounds())
+}
+
+/// 一个独立的剪贴板写入器，供贴图工具条的「复制」回调使用。
+pub fn clipboard_writer() -> WinBackend {
+    WinBackend::default()
 }
 
 /// 抓取行为。`backend = "auto"` 的强制项与阈值都在这里（§9.6 `[capture]`）。
@@ -445,6 +469,40 @@ impl ClipboardImage for WinBackend {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
             }
             Err(err) => tracing::debug!(%err, "无法创建 PNG 补写线程"),
+        }
+        Ok(())
+    }
+
+    fn write_text(&self, text: &str) -> Result<()> {
+        let units = text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let bytes = units.len() * 2;
+        unsafe {
+            open_clipboard_retry()?;
+            EmptyClipboard();
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if memory.is_null() {
+                CloseClipboard();
+                return Err(PlatformError::Os("分配剪贴板文本内存失败".into()));
+            }
+            let pointer = GlobalLock(memory) as *mut u16;
+            if pointer.is_null() {
+                GlobalFree(memory);
+                CloseClipboard();
+                return Err(PlatformError::Os("锁定剪贴板文本内存失败".into()));
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len());
+            GlobalUnlock(memory);
+            // CF_UNICODETEXT = 13。
+            if SetClipboardData(13, memory as isize) == 0 {
+                let code = GetLastError();
+                GlobalFree(memory);
+                CloseClipboard();
+                return Err(PlatformError::win32("写 CF_UNICODETEXT", code));
+            }
+            CloseClipboard();
         }
         Ok(())
     }

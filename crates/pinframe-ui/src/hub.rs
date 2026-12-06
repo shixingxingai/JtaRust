@@ -1,0 +1,268 @@
+//! 单事件循环 + 多窗口调度（§9.1 / §8.4）。
+//!
+//! winit 0.30 规定**每进程只能有一个 `EventLoop`**，Windows 后端还要求它在主线程创建。
+//! 早期实现让覆盖层、贴图、设置各自在子线程 `EventLoop::new()`，热键触发后必然 panic
+//! （第二事件循环）或窗口根本不出现。现在只有主线程这一个循环：
+//!
+//! - 后台线程（热键、抓屏、剪贴板）通过 [`dispatch`] 投递 [`UiCommand`]；
+//! - `Hub` 在 `user_event` 里创建对应 view 的窗口；
+//! - `window_event` 按 `WindowId` 找到属主 view 并转发；
+//! - view 结束后只回收自己，**不退出循环**（托盘常驻）。
+//!
+//! CLI 仍可走各模块自带的 `run()`：那是独立进程，只有一个循环。
+
+use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
+
+use anyhow::{Context, Result, anyhow};
+use tracing::{info, warn};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::window::WindowId;
+
+use crate::overlay::{FrozenFrame, Outcome, Overlay, OverlayOptions};
+use crate::pin::{PinApp, PinImage, PinOptions};
+use crate::settings::{SettingsApp, SettingsOptions};
+
+/// 从任意线程投递给 UI 主线程的命令。
+pub enum UiCommand {
+    Overlay(Box<OverlayJob>),
+    Pins(PinJob),
+    Settings(Box<SettingsJob>),
+    Quit,
+}
+
+pub struct OverlayJob {
+    pub frame: FrozenFrame,
+    pub options: OverlayOptions,
+    /// 覆盖层结局回传；调用方（抓屏线程）据此裁剪/落盘/写剪贴板。
+    pub reply: Sender<Result<Outcome>>,
+}
+
+pub struct PinJob {
+    pub images: Vec<PinImage>,
+    pub options: PinOptions,
+}
+
+pub struct SettingsJob {
+    pub options: SettingsOptions,
+}
+
+fn proxy_slot() -> &'static Mutex<Option<EventLoopProxy<UiCommand>>> {
+    static PROXY: OnceLock<Mutex<Option<EventLoopProxy<UiCommand>>>> = OnceLock::new();
+    PROXY.get_or_init(|| Mutex::new(None))
+}
+
+/// 投递一条 UI 命令。UI 循环未就绪或已退出时返回错误，调用方负责提示。
+pub fn dispatch(command: UiCommand) -> Result<()> {
+    let guard = proxy_slot()
+        .lock()
+        .map_err(|_| anyhow!("UI 代理锁被污染"))?;
+    let Some(proxy) = guard.as_ref() else {
+        return Err(anyhow!("UI 事件循环尚未就绪"));
+    };
+    proxy
+        .send_event(command)
+        .map_err(|_| anyhow!("UI 事件循环已退出"))
+}
+
+/// 托盘「退出」：走同一个循环，保证窗口与 GPU 资源按顺序释放。
+pub fn request_quit() {
+    let _ = dispatch(UiCommand::Quit);
+}
+
+#[derive(Default)]
+pub struct Hub {
+    overlay: Option<Overlay>,
+    overlay_reply: Option<Sender<Result<Outcome>>>,
+    pins: Option<PinApp>,
+    settings: Option<SettingsApp>,
+}
+
+impl Hub {
+    fn open_overlay(&mut self, event_loop: &ActiveEventLoop, job: OverlayJob) {
+        if self.overlay.is_some() {
+            let _ = job
+                .reply
+                .send(Err(anyhow!("截图覆盖层已打开，忽略重复触发的热键")));
+            return;
+        }
+        let mut overlay = match Overlay::new(job.frame, job.options) {
+            Ok(overlay) => overlay,
+            Err(err) => {
+                let _ = job.reply.send(Err(err));
+                return;
+            }
+        };
+        match overlay.open(event_loop) {
+            Ok(()) => {
+                info!("覆盖层已打开");
+                self.overlay = Some(overlay);
+                self.overlay_reply = Some(job.reply);
+            }
+            Err(err) => {
+                warn!(%err, "打开覆盖层失败");
+                let _ = job.reply.send(Err(err));
+            }
+        }
+    }
+
+    fn finish_overlay(&mut self) {
+        let Some(mut overlay) = self.overlay.take() else {
+            return;
+        };
+        let outcome = overlay.take_outcome();
+        info!(?outcome, "覆盖层结束");
+        if let Some(reply) = self.overlay_reply.take() {
+            let _ = reply.send(Ok(outcome));
+        }
+        // 覆盖层关闭会改变前台窗口；同一个 Esc 可能被再次投递到贴图窗口。
+        if let Some(pins) = self.pins.as_mut() {
+            pins.suppress_escape_for(std::time::Duration::from_millis(250));
+        }
+    }
+
+    fn open_pins(&mut self, event_loop: &ActiveEventLoop, job: PinJob) {
+        if self.pins.is_none() {
+            self.pins = Some(PinApp::new(job.options));
+        }
+        if let Some(pins) = self.pins.as_mut() {
+            let count = job.images.len();
+            pins.add(event_loop, job.images);
+            if pins.is_empty() {
+                warn!(count, "贴图窗口创建后立即为空");
+                self.pins = None;
+            } else {
+                info!(count, "贴图窗口已创建");
+            }
+        }
+    }
+
+    fn open_settings(&mut self, event_loop: &ActiveEventLoop, job: SettingsJob) {
+        if let Some(settings) = self.settings.as_ref() {
+            settings.focus();
+            return;
+        }
+        let mut settings = SettingsApp::new(job.options);
+        match settings.open(event_loop) {
+            Ok(()) => {
+                info!("设置窗口已打开");
+                self.settings = Some(settings);
+            }
+            Err(err) => warn!(%err, "打开设置窗口失败"),
+        }
+    }
+}
+
+impl ApplicationHandler<UiCommand> for Hub {
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
+        info!("UI 事件循环就绪（单循环 + 多窗口）");
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, command: UiCommand) {
+        match command {
+            UiCommand::Overlay(job) => self.open_overlay(event_loop, *job),
+            UiCommand::Pins(job) => self.open_pins(event_loop, job),
+            UiCommand::Settings(job) => self.open_settings(event_loop, *job),
+            UiCommand::Quit => {
+                // 覆盖层还开着时先给它一个取消结局，避免抓屏线程永远等下去。
+                self.finish_overlay();
+                info!("收到退出命令");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.window_id() == Some(window_id))
+        {
+            let done = self
+                .overlay
+                .as_mut()
+                .is_some_and(|overlay| overlay.handle_event(event));
+            if done {
+                self.finish_overlay();
+            }
+            return;
+        }
+
+        if self
+            .pins
+            .as_ref()
+            .is_some_and(|pins| pins.contains(window_id))
+        {
+            let empty = self
+                .pins
+                .as_mut()
+                .is_some_and(|pins| pins.handle_event(window_id, event));
+            if empty {
+                info!(?window_id, "最后一张贴图已关闭，回收贴图 view");
+                self.pins = None;
+            }
+            return;
+        }
+
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.window_id() == Some(window_id))
+        {
+            let closed = self
+                .settings
+                .as_mut()
+                .is_some_and(|settings| settings.handle_event(event));
+            if closed {
+                self.settings = None;
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.overlay.as_mut().is_some_and(Overlay::tick) {
+            self.finish_overlay();
+        }
+        if self.pins.as_mut().is_some_and(|pins| {
+            pins.tick();
+            pins.is_empty()
+        }) {
+            self.pins = None;
+        }
+        if self.settings.as_mut().is_some_and(SettingsApp::tick) {
+            self.settings = None;
+        }
+    }
+}
+
+/// 启动主事件循环。**必须在主线程调用，且整个进程只能调用一次。**
+pub fn run() -> Result<()> {
+    let event_loop = EventLoop::<UiCommand>::with_user_event()
+        .build()
+        .context("创建 UI 事件循环失败")?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    {
+        let mut guard = proxy_slot()
+            .lock()
+            .map_err(|_| anyhow!("UI 代理锁被污染"))?;
+        *guard = Some(event_loop.create_proxy());
+    }
+
+    let mut hub = Hub::default();
+    event_loop
+        .run_app(&mut hub)
+        .context("UI 事件循环异常退出")?;
+
+    if let Ok(mut guard) = proxy_slot().lock() {
+        *guard = None;
+    }
+    Ok(())
+}

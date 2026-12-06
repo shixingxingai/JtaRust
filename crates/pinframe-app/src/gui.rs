@@ -1,0 +1,806 @@
+//! M5 系统集成装配：热键 / 托盘 / 单实例 / 自启 / 设置 / 贴图入口。
+//!
+//! 平台细节都在 `pinframe-win`；窗口与事件循环都在 `pinframe-ui::hub`。
+//! 这里只做「配置 → 逻辑键组合 → 动作」的映射，以及跨线程的状态簿记。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use pinframe_core::geom::PhysicalRect;
+use pinframe_platform::{
+    Autostart, ClipboardImage, HotkeyId, HotkeyManager, KeyCombo, MenuItem, Notifier,
+    ScreenCapture, SingleInstance, Tray, WindowExt,
+};
+use pinframe_ui::hub::{self, OverlayJob, PinJob, SettingsJob, UiCommand};
+use pinframe_ui::overlay::OverlayWindowHost;
+use pinframe_ui::pin::PinWindowHost;
+use pinframe_win::{WinAutostart, WinBackend, WinHotkeys, WinSingleInstance, WinTray, WinWindow};
+use tracing::{info, warn};
+
+use crate::config::Config;
+use crate::state::{AppEvent, AppState, Command, CommitTarget, HotkeyKind, Reducer};
+
+const ID_CAPTURE: HotkeyId = HotkeyId(1);
+const ID_REPEAT: HotkeyId = HotkeyId(2);
+const ID_PIN: HotkeyId = HotkeyId(3);
+const ID_TOGGLE_PINS: HotkeyId = HotkeyId(4);
+const ID_FULLSCREEN: HotkeyId = HotkeyId(5);
+const ID_SETTINGS: HotkeyId = HotkeyId(6);
+const ID_QUIT: HotkeyId = HotkeyId(7);
+
+static HOTKEYS: OnceLock<Mutex<Option<WinHotkeys>>> = OnceLock::new();
+static PIN_WINDOWS: OnceLock<Mutex<HashMap<u64, PinEntry>>> = OnceLock::new();
+static PIN_PIXELS: AtomicU64 = AtomicU64::new(0);
+static LAST_RECT: Mutex<Option<PhysicalRect>> = Mutex::new(None);
+static PINS_HIDDEN: OnceLock<Mutex<bool>> = OnceLock::new();
+static SINGLETON: OnceLock<WinSingleInstance> = OnceLock::new();
+static TRAY: OnceLock<Arc<WinTray>> = OnceLock::new();
+static CONFIG: OnceLock<RwLock<Config>> = OnceLock::new();
+static REDUCER: OnceLock<Mutex<Reducer>> = OnceLock::new();
+
+struct PinEntry {
+    window: Arc<WinWindow>,
+    pixels: u64,
+}
+
+fn pin_windows() -> &'static Mutex<HashMap<u64, PinEntry>> {
+    PIN_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pins_hidden_slot() -> &'static Mutex<bool> {
+    PINS_HIDDEN.get_or_init(|| Mutex::new(false))
+}
+
+fn reducer() -> &'static Mutex<Reducer> {
+    REDUCER.get_or_init(|| Mutex::new(Reducer::default()))
+}
+
+fn config() -> Config {
+    CONFIG
+        .get()
+        .map(|lock| {
+            lock.read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
+        .unwrap_or_default()
+}
+
+fn replace_config(next: Config) {
+    if let Some(lock) = CONFIG.get() {
+        *lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+    }
+}
+
+/// 托盘气泡。没有托盘（CLI 或早期启动失败）时只落日志。
+fn notify(title: &str, body: &str) {
+    if let Some(tray) = TRAY.get()
+        && let Err(err) = tray.notify(title, body)
+    {
+        warn!(%err, "托盘通知失败");
+    }
+}
+
+/// 跑一次状态迁移。返回的 `Command` 里只有需要这里执行的部分会被执行；
+/// 抓屏/建窗等重活由调用方在拿到 `true` 后自己启动，避免 reducer 依赖平台。
+fn transition(event: AppEvent) -> (AppState, Vec<Command>) {
+    let mut guard = reducer()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let before = guard.state();
+    let commands = guard.dispatch(event);
+    let after = guard.state();
+    if before != after {
+        tracing::debug!(?before, ?after, "状态迁移");
+    }
+    (after, commands)
+}
+
+/// 托盘显隐所有贴图（SYS-01），通过 DWM cloaking 避免闪烁（§9.1）。
+pub fn toggle_pins() -> bool {
+    let guard = pin_windows().lock().ok();
+    let Some(windows) = guard else { return false };
+    if windows.is_empty() {
+        return false;
+    }
+    let Ok(mut hidden) = pins_hidden_slot().lock() else {
+        return false;
+    };
+    *hidden = !*hidden;
+    for entry in windows.values() {
+        entry.window.set_cloaked(*hidden);
+    }
+    *hidden
+}
+
+/// 抓屏前把贴图从合成器里摘掉（§5.1 / §9.1）：cloak 不产生隐藏/恢复的闪烁，
+/// WGC 也不会把贴图拍进冻结帧。Drop 时按用户当前的「隐藏贴图」状态恢复。
+struct CaptureCloak;
+
+impl CaptureCloak {
+    fn begin() -> Self {
+        for entry in pin_windows()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+        {
+            entry.window.set_capture_hidden(true);
+        }
+        Self
+    }
+}
+
+impl Drop for CaptureCloak {
+    fn drop(&mut self) {
+        // 只撤掉「抓屏排除」，用户自己隐藏的贴图仍保持隐藏。
+        for entry in pin_windows()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+        {
+            entry.window.set_capture_hidden(false);
+        }
+    }
+}
+
+/// 覆盖层窗口的平台钩子：句柄绑定 + IME 候选框定位（ANN-03）。
+#[derive(Default)]
+struct AppOverlayHost {
+    window: Mutex<Option<WinWindow>>,
+}
+
+impl OverlayWindowHost for AppOverlayHost {
+    fn attach(
+        &self,
+        handle: raw_window_handle::RawWindowHandle,
+    ) -> std::result::Result<(), String> {
+        let window = WinWindow::attach(handle).map_err(|err| err.to_string())?;
+        if let Ok(mut guard) = self.window.lock() {
+            *guard = Some(window);
+        }
+        Ok(())
+    }
+
+    fn set_ime_position(&self, x: i32, y: i32) {
+        if let Ok(guard) = self.window.lock()
+            && let Some(window) = guard.as_ref()
+        {
+            window.set_ime_position(x, y);
+        }
+    }
+}
+
+pub struct AppPinHost;
+
+impl PinWindowHost for AppPinHost {
+    fn attach(
+        &self,
+        key: u64,
+        pixels: u64,
+        handle: raw_window_handle::RawWindowHandle,
+    ) -> std::result::Result<(), String> {
+        let window = WinWindow::attach(handle).map_err(|err| err.to_string())?;
+        // PIN-03：贴图不进任务栏 / Alt-Tab。
+        window.set_skip_taskbar(true);
+        if let Ok(mut guard) = pin_windows().lock() {
+            guard.insert(
+                key,
+                PinEntry {
+                    window: Arc::new(window),
+                    pixels,
+                },
+            );
+        }
+        PIN_PIXELS.fetch_add(pixels, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_click_through(&self, key: u64, on: bool) {
+        if let Ok(guard) = pin_windows().lock()
+            && let Some(entry) = guard.get(&key)
+        {
+            entry.window.set_click_through(on);
+        }
+    }
+
+    fn set_always_on_top(&self, key: u64, on: bool) {
+        if let Ok(guard) = pin_windows().lock()
+            && let Some(entry) = guard.get(&key)
+        {
+            entry.window.set_always_on_top(on);
+        }
+    }
+
+    fn set_cloaked(&self, key: u64, on: bool) {
+        if let Ok(guard) = pin_windows().lock()
+            && let Some(entry) = guard.get(&key)
+        {
+            entry.window.set_cloaked(on);
+        }
+    }
+
+    fn detached(&self, key: u64) {
+        if let Ok(mut guard) = pin_windows().lock()
+            && let Some(entry) = guard.remove(&key)
+        {
+            PIN_PIXELS.fetch_sub(entry.pixels, Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn run() -> Result<()> {
+    // GUI 路径必须自己初始化日志：`main` 只负责 CLI 输出，不碰订阅器。
+    let log_dir = crate::paths::log_dir()?;
+    let _log_guard = crate::logging::init(&log_dir)?;
+
+    let config_path = crate::paths::config_path()?;
+    let loaded = Config::load_or_create(&config_path)?;
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        config_version = loaded.config_version,
+        "Pinframe GUI 启动"
+    );
+    let _ = CONFIG.set(RwLock::new(loaded.clone()));
+
+    let backend = Arc::new(backend_from_config(&loaded));
+    backend.prewarm_async();
+    pinframe_ui::overlay::prewarm_gpu();
+
+    if loaded.general.single_instance {
+        let single = WinSingleInstance::new(Arc::new(|args: Vec<String>| {
+            handle_forwarded(&args);
+        }));
+        if !single.acquire()? {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            single.forward(&args)?;
+            info!("已有实例在运行，命令行已转发");
+            return Ok(());
+        }
+        let _ = SINGLETON.set(single);
+    }
+
+    // 托盘必须先于热键：注册失败/冲突要用气泡告诉用户，而不是只写日志。
+    let tray_sink: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(|id: u32| {
+        if id < 100 {
+            handle_action(HotkeyId(id));
+        }
+    });
+    let tray = Arc::new(WinTray::new(tray_sink));
+    tray.set_menu(vec![
+        MenuItem {
+            id: ID_CAPTURE.0,
+            label: "截图".into(),
+            enabled: true,
+        },
+        MenuItem {
+            id: ID_PIN.0,
+            label: "剪贴板贴图".into(),
+            enabled: true,
+        },
+        MenuItem {
+            id: ID_TOGGLE_PINS.0,
+            label: "隐藏/显示贴图".into(),
+            enabled: true,
+        },
+        MenuItem {
+            id: 99,
+            label: "历史记录（v1.1）".into(),
+            enabled: false,
+        },
+        MenuItem {
+            id: ID_SETTINGS.0,
+            label: "设置".into(),
+            enabled: true,
+        },
+        MenuItem {
+            id: ID_QUIT.0,
+            label: "退出".into(),
+            enabled: true,
+        },
+    ])?;
+    let _ = TRAY.set(tray);
+
+    let sink: Arc<dyn Fn(HotkeyId) + Send + Sync> = Arc::new(handle_action);
+    install_hotkeys(&loaded, sink.clone(), true)?;
+
+    if loaded.general.start_with_windows {
+        let autostart = WinAutostart;
+        if let Err(err) = autostart.enable() {
+            warn!(%err, "设置开机自启失败");
+            notify("开机自启设置失败", &err.to_string());
+        }
+    }
+
+    info!("GUI 就绪，进入主事件循环");
+    let result = hub::run();
+    info!("GUI 退出");
+    result
+}
+
+/// 第二个实例转发的参数：支持截图 / 全屏 / 贴图，其余只记录。
+fn handle_forwarded(args: &[String]) {
+    let Ok(command) = crate::cli::parse(args) else {
+        warn!(?args, "其他实例传来的参数无法解析");
+        return;
+    };
+    match command {
+        crate::cli::Command::Capture => request_capture(false),
+        crate::cli::Command::CaptureFull => request_fullscreen(),
+        crate::cli::Command::PinFile(path) => spawn_pin_file(&path),
+        other => warn!(?args, ?other, "其他实例传来的模式暂不支持"),
+    }
+}
+
+fn backend_from_config(config: &Config) -> WinBackend {
+    WinBackend::with_options(pinframe_win::WinOptions {
+        preference: config.capture.preference(),
+        include_cursor: config.capture.include_cursor,
+        wgc_slow_threshold: Duration::from_millis(config.capture.wgc_slow_threshold_ms.max(1)),
+    })
+}
+
+fn install_hotkeys(
+    config: &Config,
+    sink: Arc<dyn Fn(HotkeyId) + Send + Sync>,
+    report_failures: bool,
+) -> Result<()> {
+    // 先撤掉旧注册，否则 probe_conflict 会把「自己上次注册的键」当成冲突（SYS-05 热生效）。
+    let slot = HOTKEYS.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock()
+        && let Some(mut old) = guard.take()
+    {
+        old.unregister_all();
+        drop(old);
+    }
+
+    let mut manager = WinHotkeys::new(sink);
+    let combos = [
+        (ID_CAPTURE, &config.hotkeys.capture),
+        (ID_REPEAT, &config.hotkeys.repeat_last),
+        (ID_PIN, &config.hotkeys.pin_clipboard),
+        (ID_TOGGLE_PINS, &config.hotkeys.toggle_pins),
+        (ID_FULLSCREEN, &config.hotkeys.capture_full),
+        (ID_SETTINGS, &config.hotkeys.open_settings),
+    ];
+    let mut failures = Vec::new();
+    for (id, value) in combos {
+        let Some(combo) = KeyCombo::parse(value) else {
+            warn!(%value, "热键配置无法解析，已跳过");
+            failures.push(format!("{value}：格式无法识别"));
+            continue;
+        };
+        if let Ok(Some(reason)) = manager.probe_conflict(combo) {
+            warn!(%value, %reason, "全局热键冲突");
+            failures.push(format!("{value}：{reason}"));
+            continue;
+        }
+        if let Err(err) = manager.register(id, combo) {
+            warn!(%err, %value, "全局热键注册失败");
+            failures.push(format!("{value}：{err}"));
+        }
+    }
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(manager);
+    }
+    if report_failures && !failures.is_empty() {
+        notify(
+            "全局热键未全部生效",
+            &format!(
+                "{}\n请在设置里改键，或先关闭占用该键的程序。",
+                failures.join("\n")
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn handle_action(id: HotkeyId) {
+    match id {
+        ID_CAPTURE => request_capture(false),
+        ID_REPEAT => request_capture(true),
+        ID_PIN => request_pin_from_clipboard(),
+        ID_TOGGLE_PINS => {
+            toggle_pins();
+        }
+        ID_FULLSCREEN => request_fullscreen(),
+        ID_SETTINGS => request_settings(),
+        ID_QUIT => hub::request_quit(),
+        _ => {}
+    }
+}
+
+fn request_capture(repeat: bool) {
+    let (state, commands) = transition(AppEvent::Hotkey(HotkeyKind::Capture));
+    if state != AppState::Selecting || !commands.contains(&Command::Capture) {
+        notify("正在截图", "请先完成或取消当前截图。");
+        return;
+    }
+    spawn_capture(repeat);
+}
+
+fn request_pin_from_clipboard() {
+    let (state, commands) = transition(AppEvent::Hotkey(HotkeyKind::Pin));
+    if state != AppState::Pinning || !commands.contains(&Command::CreatePin) {
+        notify("暂时不能贴图", "截图覆盖层打开时不允许创建贴图。");
+        return;
+    }
+    spawn_pin_from_clipboard();
+}
+
+fn request_settings() {
+    let (_, commands) = transition(AppEvent::TrayShowSettings);
+    if commands.contains(&Command::OpenSettings) {
+        spawn_settings();
+    }
+}
+
+fn capture_once(backend: &WinBackend) -> Result<pinframe_platform::CapturedFrame> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    backend.request_virtual_desktop(sender)?;
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .context("等待捕获线程超时")?
+        .map_err(anyhow::Error::from)
+}
+
+fn crop(
+    frame: &pinframe_platform::CapturedFrame,
+    rect: PhysicalRect,
+) -> Result<pinframe_platform::RawImage> {
+    let (width, height, rgba) = crate::cli::crop_rgba(
+        frame.width,
+        frame.height,
+        frame.origin_x,
+        frame.origin_y,
+        &frame.rgba,
+        rect,
+    )
+    .with_context(|| format!("选区 {rect} 不在冻结帧 {} 内", frame.bounds()))?;
+    pinframe_platform::RawImage::from_rgba(width, height, rgba).context("裁剪结果长度不一致")
+}
+
+fn finish_image(
+    frame: &pinframe_platform::CapturedFrame,
+    result: pinframe_ui::overlay::CaptureResult,
+    font: Option<&[u8]>,
+) -> Result<pinframe_platform::RawImage> {
+    *LAST_RECT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.rect);
+    let cropped = crop(frame, result.rect)?;
+    let rgba = pinframe_core::annotation::render_annotations(
+        &cropped.rgba,
+        cropped.width,
+        cropped.height,
+        pinframe_core::geom::PhysicalPoint::new(result.rect.x, result.rect.y),
+        &result.doc,
+        font,
+    )
+    .map_err(anyhow::Error::msg)?;
+    pinframe_platform::RawImage::from_rgba(cropped.width, cropped.height, rgba)
+        .context("成品图长度不一致")
+}
+
+fn spawn_capture(repeat: bool) {
+    let _ = std::thread::Builder::new()
+        .name("pinframe-capture".into())
+        .spawn(move || {
+            if let Err(err) = capture_flow(repeat) {
+                warn!(%err, "截图流程失败");
+                notify("截图失败", &format!("{err:#}"));
+                transition(AppEvent::CaptureAborted);
+            }
+        });
+}
+
+fn capture_flow(repeat: bool) -> Result<()> {
+    // 抓取前先 cloak 贴图；守卫在函数返回（含错误路径）时恢复。
+    let _cloak = CaptureCloak::begin();
+    pinframe_ui::overlay::prewarm_gpu();
+    let config = config();
+    let backend = backend_from_config(&config);
+    let frame = capture_once(&backend)?;
+    let font = pinframe_win::system_cjk_font();
+    let options = pinframe_ui::overlay::OverlayOptions {
+        font: font.clone(),
+        color: parse_color(&config.annotate.default_color),
+        width: u32::from(config.annotate.default_width).clamp(1, 20),
+        copy_text: {
+            let clipboard = backend.clone();
+            Some(Arc::new(move |text: &str| {
+                if let Err(err) = clipboard.write_text(text) {
+                    warn!(%err, "复制色值失败");
+                }
+            }))
+        },
+        ime_position: None,
+        host: Some(Arc::new(AppOverlayHost::default())),
+    };
+
+    let outcome = if repeat {
+        let last = LAST_RECT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .filter(|rect| frame.bounds().contains_rect(*rect))
+            .or_else(|| {
+                pinframe_win::cursor_monitor_bounds(&frame.monitors)
+                    .and_then(|rect| rect.intersection(frame.bounds()))
+            });
+        match last {
+            Some(rect) => {
+                pinframe_ui::overlay::Outcome::Selected(pinframe_ui::overlay::CaptureResult {
+                    rect,
+                    doc: pinframe_core::annotation::AnnotationDoc::new(),
+                })
+            }
+            None => show_overlay(&frame, options)?,
+        }
+    } else {
+        show_overlay(&frame, options)?
+    };
+
+    let (target, result) = match &outcome {
+        pinframe_ui::overlay::Outcome::Cancelled => {
+            transition(AppEvent::OverlayCancelled);
+            return Ok(());
+        }
+        pinframe_ui::overlay::Outcome::Selected(result) => {
+            (CommitTarget::Clipboard, result.clone())
+        }
+        pinframe_ui::overlay::Outcome::Save(result) => (CommitTarget::Save, result.clone()),
+        pinframe_ui::overlay::Outcome::Pin(result) => (CommitTarget::Pin, result.clone()),
+    };
+
+    // 覆盖层关闭时选区已经确定：先补一次 PointerUp(valid)，再提交。
+    // （应用级状态不跟踪拖拽细节，但 Commit 只允许从 Annotating 发起。）
+    transition(AppEvent::PointerUp { valid: true });
+    transition(AppEvent::Commit(target));
+    let image = finish_image(&frame, result, font.as_deref())?;
+    match target {
+        CommitTarget::Clipboard => {
+            backend.write_image(&image).context("写入剪贴板失败")?;
+        }
+        CommitTarget::Save => {
+            let path = crate::save::save_image(&image, &config)?;
+            info!(path = %path.display(), "已保存截图");
+        }
+        CommitTarget::Pin => create_pin(image),
+    }
+    transition(AppEvent::CommitDone);
+    Ok(())
+}
+
+fn show_overlay(
+    frame: &pinframe_platform::CapturedFrame,
+    options: pinframe_ui::overlay::OverlayOptions,
+) -> Result<pinframe_ui::overlay::Outcome> {
+    let frozen = pinframe_ui::overlay::FrozenFrame::from(frame.clone());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    hub::dispatch(UiCommand::Overlay(Box::new(OverlayJob {
+        frame: frozen,
+        options,
+        reply: sender,
+    })))?;
+    receiver
+        .recv_timeout(Duration::from_secs(300))
+        .context("等待覆盖层结果超时")?
+}
+
+fn request_fullscreen() {
+    let (state, commands) = transition(AppEvent::Hotkey(HotkeyKind::Capture));
+    if state != AppState::Selecting || !commands.contains(&Command::Capture) {
+        notify("正在截图", "请先完成或取消当前截图。");
+        return;
+    }
+    spawn_fullscreen();
+}
+
+fn spawn_fullscreen() {
+    let _ = std::thread::Builder::new()
+        .name("pinframe-full".into())
+        .spawn(move || {
+            let result = (|| -> Result<()> {
+                let _cloak = CaptureCloak::begin();
+                let backend = backend_from_config(&config());
+                let frame = capture_once(&backend)?;
+                let target = pinframe_win::cursor_monitor_bounds(&frame.monitors)
+                    .unwrap_or_else(|| frame.bounds());
+                let image = crop(&frame, target)?;
+                backend.write_image(&image).context("写入剪贴板失败")?;
+                Ok(())
+            })();
+            if let Err(err) = result {
+                warn!(%err, "全屏截图失败");
+                notify("全屏截图失败", &format!("{err:#}"));
+            }
+            transition(AppEvent::CaptureFinished);
+        });
+}
+
+fn spawn_pin_from_clipboard() {
+    let _ = std::thread::Builder::new()
+        .name("pinframe-pin".into())
+        .spawn(move || {
+            let backend = backend_from_config(&config());
+            match backend.read_image() {
+                Ok(Some(image)) => create_pin(image),
+                Ok(None) => {
+                    warn!("剪贴板里没有图片，无法贴图");
+                    notify("无法贴图", "剪贴板里没有图片。");
+                    transition(AppEvent::PinCreated(false));
+                }
+                Err(err) => {
+                    warn!(%err, "读取剪贴板失败");
+                    notify("读取剪贴板失败", &err.to_string());
+                    transition(AppEvent::PinCreated(false));
+                }
+            }
+        });
+}
+
+fn spawn_pin_file(path: &str) {
+    let path = path.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("pinframe-pin-file".into())
+        .spawn(move || match image::open(&path) {
+            Ok(decoded) => {
+                let rgba = decoded.to_rgba8();
+                match pinframe_platform::RawImage::from_rgba(
+                    rgba.width(),
+                    rgba.height(),
+                    rgba.into_raw(),
+                ) {
+                    Some(image) => create_pin(image),
+                    None => {
+                        notify("无法贴图", "图片解码结果长度不一致。");
+                        transition(AppEvent::PinCreated(false));
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(%err, "读取图片失败");
+                notify("无法贴图", &format!("读取图片失败：{err}"));
+                transition(AppEvent::PinCreated(false));
+            }
+        });
+}
+
+fn create_pin(image: pinframe_platform::RawImage) {
+    let config = config();
+    let windows = pin_windows()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len();
+    let pixels = PIN_PIXELS.load(Ordering::Relaxed);
+    if !pinframe_ui::pin::budget_allows(
+        windows,
+        pixels,
+        &image,
+        config.pin.max_windows as usize,
+        config.pin.max_total_megapixels,
+    ) {
+        warn!("贴图数量或总像素超出预算，已拒绝创建");
+        notify("无法贴图", "贴图数量或总像素超出预算。");
+        transition(AppEvent::PinCreated(false));
+        return;
+    }
+    let cursor = pinframe_win::cursor_position();
+    let item = pinframe_ui::pin::PinImage {
+        image: image.clone(),
+        position: cursor.map(|point| pinframe_core::geom::PhysicalPoint::new(point.x, point.y)),
+    };
+    let clipboard = pinframe_win::clipboard_writer();
+    let options = pinframe_ui::pin::PinOptions {
+        font: pinframe_win::system_cjk_font(),
+        opacity: config.pin.default_opacity,
+        shadow: config.pin.shadow,
+        host: Some(Arc::new(AppPinHost)),
+        copy: Some(Arc::new(move |image| {
+            if let Err(err) = clipboard.write_image(image) {
+                warn!(%err, "贴图复制失败");
+            }
+        })),
+        save: Some(Arc::new(move |image| {
+            if let Err(err) = crate::save::save_image(image, &config) {
+                warn!(%err, "贴图保存失败");
+            }
+        })),
+    };
+    let dispatched = hub::dispatch(UiCommand::Pins(PinJob {
+        images: vec![item],
+        options,
+    }));
+    let ok = dispatched.is_ok();
+    if let Err(err) = dispatched {
+        warn!(%err, "投递贴图任务失败");
+        notify("无法贴图", &err.to_string());
+    }
+    transition(AppEvent::PinCreated(ok));
+}
+
+fn spawn_settings() {
+    let config = config();
+    let view = pinframe_ui::settings::SettingsView {
+        capture_hotkey: config.hotkeys.capture.clone(),
+        repeat_hotkey: config.hotkeys.repeat_last.clone(),
+        pin_hotkey: config.hotkeys.pin_clipboard.clone(),
+        toggle_pins_hotkey: config.hotkeys.toggle_pins.clone(),
+        fullscreen_hotkey: config.hotkeys.capture_full.clone(),
+        settings_hotkey: config.hotkeys.open_settings.clone(),
+        save_dir: config.output.save_dir.clone(),
+        format: config.output.format.clone(),
+        jpg_quality: config.output.jpg_quality,
+        default_color: config.annotate.default_color.clone(),
+        default_width: u32::from(config.annotate.default_width),
+        default_opacity: config.pin.default_opacity,
+        max_megapixels: config.pin.max_total_megapixels,
+        start_with_windows: config.general.start_with_windows,
+    };
+    let config_path = match crate::paths::config_path() {
+        Ok(path) => path,
+        Err(err) => {
+            warn!(%err, "无法解析配置路径");
+            notify("无法打开设置", "配置路径不可用。");
+            return;
+        }
+    };
+    let sink: Arc<dyn Fn(HotkeyId) + Send + Sync> = Arc::new(handle_action);
+    let on_save = Arc::new(move |next: pinframe_ui::settings::SettingsView| {
+        let mut updated = config.clone();
+        updated.hotkeys.capture = next.capture_hotkey;
+        updated.hotkeys.repeat_last = next.repeat_hotkey;
+        updated.hotkeys.pin_clipboard = next.pin_hotkey;
+        updated.hotkeys.toggle_pins = next.toggle_pins_hotkey;
+        updated.hotkeys.capture_full = next.fullscreen_hotkey;
+        updated.hotkeys.open_settings = next.settings_hotkey;
+        updated.output.save_dir = next.save_dir;
+        updated.output.format = next.format;
+        updated.output.jpg_quality = next.jpg_quality;
+        updated.annotate.default_color = next.default_color;
+        updated.annotate.default_width = next.default_width.clamp(1, 20) as u8;
+        updated.pin.default_opacity = next.default_opacity;
+        updated.pin.max_total_megapixels = next.max_megapixels;
+        updated.general.start_with_windows = next.start_with_windows;
+        if let Err(err) = updated.save(&config_path) {
+            warn!(%err, "保存设置失败");
+            notify("保存设置失败", &err.to_string());
+            return;
+        }
+        replace_config(updated.clone());
+        if next.start_with_windows {
+            let _ = WinAutostart.enable();
+        } else {
+            let _ = WinAutostart.disable();
+        }
+        if let Err(err) = install_hotkeys(&updated, sink.clone(), true) {
+            warn!(%err, "重新注册热键失败");
+            notify("热键未生效", &err.to_string());
+        } else {
+            info!("设置已保存并热生效");
+        }
+    });
+    let options = pinframe_ui::settings::SettingsOptions {
+        view,
+        on_save,
+        font: pinframe_win::system_cjk_font(),
+    };
+    if let Err(err) = hub::dispatch(UiCommand::Settings(Box::new(SettingsJob { options }))) {
+        warn!(%err, "投递设置窗口失败");
+        notify("无法打开设置", &err.to_string());
+    }
+}
+
+fn parse_color(value: &str) -> [u8; 3] {
+    let value = value.trim().trim_start_matches('#');
+    if value.len() != 6 {
+        return [0xFF, 0x3B, 0x30];
+    }
+    let channel =
+        |range: std::ops::Range<usize>| u8::from_str_radix(&value[range], 16).unwrap_or(0xFF);
+    [channel(0..2), channel(2..4), channel(4..6)]
+}
