@@ -18,10 +18,9 @@
 
 ### 新增
 
-- 使用教程 `docs/user-guide.md`：安装、截图、标注、贴图、设置、命令行与 FAQ；
+- 使用教程 `USAGE.md`：安装、截图、标注、贴图、设置、命令行与 FAQ；
 - GitHub 社区文件：Issue 模板、PR 模板、行为准则、Dependabot 配置；
-- README 重构为面向用户的落地页，补充下载、30 秒上手与已知限制；
-- 验证报告 `docs/verification-report-v0.6.md`。
+- README 重构为面向用户的落地页，补充下载、30 秒上手与已知限制。
 
 ### 修复
 

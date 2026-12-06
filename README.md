@@ -51,8 +51,7 @@ No account, no telemetry, no network access. Portable build available.
 4. 复制任意图片后按 `F3`，把图片钉在屏幕上；滚轮缩放、`Ctrl+滚轮` 调透明度；
 5. 托盘菜单或 `Ctrl+Shift+S` 打开设置。退出也用托盘菜单。
 
-完整教程（安装、截图、标注、贴图、设置、命令行、FAQ）见
-**[docs/user-guide.md](docs/user-guide.md)**。
+完整教程（安装、截图、标注、贴图、设置、命令行、FAQ）见 **[USAGE.md](USAGE.md)**。
 
 ## 默认热键
 
@@ -67,7 +66,7 @@ No account, no telemetry, no network access. Portable build available.
 
 覆盖层内：`Q/W/E/R/T/Y/U/I/0` 切换工具，`Enter`/`Ctrl+C` 复制，`Ctrl+S` 另存，
 `Ctrl+T` 贴图，`Ctrl+Z`/`Ctrl+Y` 撤销/重做，`Esc` 分层回退。
-完整速查表见 [使用教程 §8](docs/user-guide.md#8-热键速查)。
+完整速查表见 [使用教程 §8](USAGE.md#8-热键速查)。
 
 ## 功能一览
 
@@ -84,14 +83,12 @@ No account, no telemetry, no network access. Portable build available.
 
 | 文档 | 内容 |
 | --- | --- |
-| [使用教程](docs/user-guide.md) | 面向用户：安装、截图、标注、贴图、设置、命令行、FAQ |
-| [开发规格书](docs/spec.md) | 需求、坐标/DPI 模型、架构、模块设计、测试计划 |
-| [发版说明](docs/release.md) | 打包、签名、人工验证矩阵、GitHub 上线清单 |
+| [使用教程](USAGE.md) | 面向用户：安装、截图、标注、贴图、设置、命令行、FAQ |
 | [变更日志](CHANGELOG.md) | 版本变更记录 |
-| [验证报告 v0.6](docs/verification-report-v0.6.md) | 托盘 / 箭头 / 设置首帧修复的验证证据 |
 | [隐私说明](PRIVACY.md) | 数据与日志、零网络承诺 |
 | [安全策略](SECURITY.md) | 漏洞报告渠道与响应时限 |
 | [贡献指南](CONTRIBUTING.md) | 开发环境、架构边界、DCO 签名 |
+| [行为准则](CODE_OF_CONDUCT.md) | 社区交流规范 |
 | [商标说明](TRADEMARKS.md) | 名称与图标的使用边界 |
 
 ## 从源码构建
@@ -133,7 +130,6 @@ crates/
   pinframe-ui/         覆盖层 / 贴图 / 设置窗口（wgpu + egui）
   pinframe-app/        配置、日志、系统装配、状态与动作分发
   pinframe-xtask/      check-arch / check-privacy 等仓库检查
-docs/                  使用教程、规格书、发版说明、验证报告
 installer/             Inno Setup 6 安装包脚本
 tools/                 构建 / 签名 / 图标脚本
 ```
@@ -150,8 +146,7 @@ GDI、`windows-sys 0.52`。`pinframe-core` 与 `pinframe-ui` 不依赖平台 API
 - ⚠️ 4K 三屏、混合 DPI、RDP、Intel 核显透明窗仍需人工矩阵补测；
 - ⏳ 历史记录功能为 v1.1 规划，当前托盘菜单中灰显。
 
-详细进度与验收记录见 [规格书 §14](docs/spec.md) 与
-[acceptance-audit.md](docs/acceptance-audit.md)。
+公开仓库聚焦代码与用户文档；内部规格书、发版记录与验收审计不随仓库发布。
 
 ## 贡献
 
