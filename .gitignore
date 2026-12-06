@@ -11,6 +11,9 @@
 /docs
 .workbuddy/
 
+# cargo-cyclonedx 在仓库根生成，打包脚本会挪到 dist；不入库
+/bom.xml
+
 # 覆盖率产物（CI 的 lcov 与本地 llvm-cov 输出）
 lcov.info
 *.profraw

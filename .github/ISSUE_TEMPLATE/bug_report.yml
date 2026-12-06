@@ -1,0 +1,99 @@
+name: 🐛 Bug 报告
+description: 报告一个可复现的问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先：
+        1. 搜索已有 Issue，避免重复；
+        2. 阅读 `docs/user-guide.md` 的「常见问题」；
+        3. 如果是安全问题，请不要公开提交，按 `SECURITY.md` 私密报告。
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: Release 包名，或 `pinframe --version` 的输出
+      placeholder: "例：0.2.0 / Pinframe-0.2.0-portable-x64.zip"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: 安装形态
+      options:
+        - 便携版 zip
+        - 从源码构建
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本
+      description: 运行 `winver` 查看
+      placeholder: "例：Windows 11 23H2 (22631.4169)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: displays
+    attributes:
+      label: 显示器环境
+      options:
+        - 单显示器
+        - 多显示器（同 DPI）
+        - 多显示器（混合 DPI）
+        - 远程桌面 / 虚拟机
+        - 不确定
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 尽量给出稳定的最小步骤
+      placeholder: |
+        1. 按 F1 ...
+        2. 框选 ...
+        3. 按 E ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果 vs 实际结果
+      placeholder: |
+        期望：...
+        实际：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与截图
+      description: |
+        日志位于 `%LOCALAPPDATA%\Pinframe\logs\`（保留 7 天）。
+        可把相关片段粘贴到这里；截图/录屏可直接拖入 Issue。
+      placeholder: 粘贴日志片段，或说明截图已附上
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索过已有 Issue
+          required: true
+        - label: 我能在最新 Release 上复现
+          required: true
+        - label: 这不是安全问题（安全问题按 SECURITY.md 私密报告）
+          required: true

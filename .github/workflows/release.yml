@@ -45,7 +45,9 @@ jobs:
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx --locked
 
-      - name: Package (x64 + arm64, signed when secrets are present)
+      # 首个公开版本只发 x64（本机与 CI 已验证）；arm64 target 已配置，
+      # 等真机/CI 验证后再把 -Targets 改回默认的 x64 + arm64。
+      - name: Package (x64, signed when secrets are present)
         shell: pwsh
         env:
           SIGNTOOL: C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\signtool.exe
@@ -58,7 +60,7 @@ jobs:
             [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\pinframe.pfx", $bytes)
             $env:PINFRAME_PFX = "$env:RUNNER_TEMP\pinframe.pfx"
           }
-          ./tools/package.ps1 -Version $version
+          ./tools/package.ps1 -Version $version -Targets x86_64-pc-windows-msvc
 
       - name: Verify checksums
         shell: pwsh
@@ -75,3 +77,5 @@ jobs:
             dist/bom.xml
           generate_release_notes: true
           draft: true
+          # SBOM 由 cargo-cyclonedx 生成；工具不可用时不阻断发布
+          fail_on_unmatched_files: false

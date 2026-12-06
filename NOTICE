@@ -7,10 +7,10 @@ LICENSE-APACHE) or the MIT License (see LICENSE-MIT), at your option.
 Third-party components
 ----------------------
 
-The release artifacts include a machine-generated list of third-party
-components and their licenses (THIRD-PARTY-LICENSES) together with a software
-bill of materials (SBOM). Those files are authoritative for the exact set of
-dependencies of a given build.
+Release artifacts include a machine-generated list of third-party components
+and their licenses (THIRD-PARTY-LICENSES). Where the SBOM toolchain generates a
+workspace-level bill of materials, it is included as bom.xml. Those files are
+authoritative for the exact set of dependencies of a given build.
 
 The source tree embeds no third-party fonts, icons, or artwork at this stage.
 If that changes, the relevant license text will be added to this NOTICE and to

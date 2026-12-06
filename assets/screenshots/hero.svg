@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="Pinframe：Windows 截图 + 贴图工具">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0B1220"/>
+      <stop offset="0.55" stop-color="#0E1A2E"/>
+      <stop offset="1" stop-color="#111C33"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.78" cy="0.28" r="0.55">
+      <stop offset="0" stop-color="#14B8A6" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#14B8A6" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#94A3B8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#grid)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+
+  <!-- 品牌区 -->
+  <g>
+    <rect x="80" y="64" width="68" height="68" rx="18" fill="#14B8A6" fill-opacity="0.14" stroke="#2DD4BF" stroke-opacity="0.5"/>
+    <g stroke="#2DD4BF" stroke-width="5" fill="none" stroke-linecap="round">
+      <path d="M98 86v-6h6"/>
+      <path d="M130 86v-6h-6"/>
+      <path d="M98 110v6h6"/>
+      <path d="M130 110v6h-6"/>
+    </g>
+    <circle cx="114" cy="98" r="8" fill="#2DD4BF" fill-opacity="0.9"/>
+  </g>
+
+  <text x="168" y="118" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif" font-size="64" font-weight="700" fill="#F8FAFC">Pinframe</text>
+  <text x="80" y="182" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif" font-size="28" font-weight="600" fill="#CBD5E1">Windows 截图 + 贴图工具</text>
+  <text x="80" y="222" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif" font-size="19" fill="#94A3B8">F1 框选标注 · Enter 复制 · F3 把图片钉在屏幕上</text>
+
+  <!-- 特性标签 -->
+  <g font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif" font-size="15" font-weight="600">
+    <rect x="80" y="264" width="118" height="38" rx="19" fill="#14B8A6" fill-opacity="0.12" stroke="#2DD4BF" stroke-opacity="0.35"/>
+    <text x="103" y="289" fill="#5EEAD4">9 种标注</text>
+    <rect x="210" y="264" width="118" height="38" rx="19" fill="#38BDF8" fill-opacity="0.10" stroke="#38BDF8" stroke-opacity="0.32"/>
+    <text x="233" y="289" fill="#7DD3FC">贴图穿透</text>
+    <rect x="340" y="264" width="132" height="38" rx="19" fill="#A78BFA" fill-opacity="0.10" stroke="#A78BFA" stroke-opacity="0.32"/>
+    <text x="363" y="289" fill="#C4B5FD">本地零联网</text>
+    <rect x="484" y="264" width="94" height="38" rx="19" fill="#F59E0B" fill-opacity="0.10" stroke="#F59E0B" stroke-opacity="0.32"/>
+    <text x="510" y="289" fill="#FCD34D">便携版</text>
+  </g>
+
+  <!-- 热键提示 -->
+  <g font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif">
+    <rect x="80" y="372" width="64" height="40" rx="8" fill="#1E293B" stroke="#334155"/>
+    <text x="97" y="398" font-size="16" font-weight="700" fill="#E2E8F0">F1</text>
+    <text x="156" y="398" font-size="16" fill="#94A3B8">截图</text>
+
+    <rect x="238" y="372" width="112" height="40" rx="8" fill="#1E293B" stroke="#334155"/>
+    <text x="252" y="398" font-size="16" font-weight="700" fill="#E2E8F0">Shift+F1</text>
+    <text x="362" y="398" font-size="16" fill="#94A3B8">重复区域</text>
+
+    <rect x="474" y="372" width="64" height="40" rx="8" fill="#1E293B" stroke="#334155"/>
+    <text x="491" y="398" font-size="16" font-weight="700" fill="#E2E8F0">F3</text>
+    <text x="550" y="398" font-size="16" fill="#94A3B8">贴图</text>
+
+    <rect x="80" y="430" width="140" height="40" rx="8" fill="#1E293B" stroke="#334155"/>
+    <text x="94" y="456" font-size="16" font-weight="700" fill="#E2E8F0">Ctrl+Shift+S</text>
+    <text x="232" y="456" font-size="16" fill="#94A3B8">设置</text>
+
+    <rect x="314" y="430" width="82" height="40" rx="8" fill="#1E293B" stroke="#334155"/>
+    <text x="328" y="456" font-size="16" font-weight="700" fill="#E2E8F0">Enter</text>
+    <text x="408" y="456" font-size="16" fill="#94A3B8">复制</text>
+  </g>
+
+  <text x="80" y="566" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif" font-size="15" fill="#64748B">MIT OR Apache-2.0 · 无账号 · 无遥测 · 无网络请求</text>
+
+  <!-- 覆盖层示意 -->
+  <g>
+    <ellipse cx="890" cy="500" rx="250" ry="60" fill="#000000" fill-opacity="0.45" filter="url(#soft)"/>
+    <rect x="636" y="108" width="486" height="372" rx="18" fill="#0A1526" stroke="#22304A" stroke-width="1.5"/>
+    <rect x="636" y="108" width="486" height="44" rx="18" fill="#111C33"/>
+    <rect x="636" y="134" width="486" height="18" fill="#111C33"/>
+    <circle cx="660" cy="130" r="5" fill="#FF5F57"/>
+    <circle cx="678" cy="130" r="5" fill="#FEBC2E"/>
+    <circle cx="696" cy="130" r="5" fill="#28C840"/>
+    <text x="1082" y="135" text-anchor="end" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="12" fill="#64748B">Pinframe 覆盖层</text>
+
+    <!-- 背景内容示意 -->
+    <g fill="#334155" fill-opacity="0.55">
+      <rect x="666" y="176" width="150" height="10" rx="5"/>
+      <rect x="666" y="198" width="230" height="8" rx="4"/>
+      <rect x="666" y="216" width="196" height="8" rx="4"/>
+      <rect x="666" y="248" width="120" height="8" rx="4"/>
+      <rect x="666" y="266" width="210" height="8" rx="4"/>
+      <rect x="666" y="284" width="176" height="8" rx="4"/>
+      <rect x="666" y="330" width="90" height="8" rx="4"/>
+      <rect x="666" y="348" width="200" height="8" rx="4"/>
+      <rect x="666" y="366" width="160" height="8" rx="4"/>
+    </g>
+
+    <!-- 选区 -->
+    <rect x="700" y="170" width="300" height="212" fill="#38BDF8" fill-opacity="0.05" stroke="#F8FAFC" stroke-width="2"/>
+    <g fill="#F8FAFC">
+      <circle cx="700" cy="170" r="5"/>
+      <circle cx="850" cy="170" r="5"/>
+      <circle cx="1000" cy="170" r="5"/>
+      <circle cx="700" cy="276" r="5"/>
+      <circle cx="1000" cy="276" r="5"/>
+      <circle cx="700" cy="382" r="5"/>
+      <circle cx="850" cy="382" r="5"/>
+      <circle cx="1000" cy="382" r="5"/>
+    </g>
+
+    <!-- 尺寸标签 -->
+    <rect x="700" y="146" width="86" height="20" rx="4" fill="#0F172A" fill-opacity="0.9"/>
+    <text x="708" y="160" font-family="'Segoe UI',sans-serif" font-size="11" fill="#94A3B8">1024 × 640</text>
+
+    <!-- 箭头标注 -->
+    <path d="M732 344 L918 237" stroke="#FF3B30" stroke-width="9" stroke-linecap="round"/>
+    <polygon points="950,220 928,255 909,220" fill="#FF3B30"/>
+
+    <!-- 放大镜 -->
+    <circle cx="1044" cy="330" r="34" fill="#0B1220" stroke="#38BDF8" stroke-width="2"/>
+    <circle cx="1044" cy="330" r="26" fill="#1E3A5F"/>
+    <path d="M1044 304v52M1018 330h52" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.5"/>
+    <circle cx="1049" cy="325" r="3" fill="#FF3B30"/>
+    <rect x="1000" y="376" width="88" height="22" rx="4" fill="#0F172A" fill-opacity="0.92"/>
+    <text x="1008" y="391" font-family="'Segoe UI',monospace" font-size="11" fill="#94A3B8">#1E3A5F</text>
+
+    <!-- 工具栏 -->
+    <rect x="688" y="404" width="382" height="52" rx="10" fill="#0B1220" stroke="#22304A"/>
+    <g font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="12">
+      <text x="704" y="436" fill="#5EEAD4" font-weight="700">Q 矩形</text>
+      <text x="760" y="436" fill="#94A3B8">W 椭圆</text>
+      <rect x="822" y="416" width="70" height="28" rx="6" fill="#FF3B30" fill-opacity="0.18" stroke="#FF3B30" stroke-opacity="0.5"/>
+      <text x="834" y="435" fill="#FCA5A5" font-weight="700">E 箭头</text>
+      <text x="906" y="436" fill="#94A3B8">R 直线</text>
+      <text x="962" y="436" fill="#94A3B8">T 画笔</text>
+      <text x="1018" y="436" fill="#94A3B8">U 文字</text>
+    </g>
+    <g>
+      <circle cx="706" cy="450" r="5" fill="#FF3B30"/>
+      <circle cx="726" cy="450" r="5" fill="#FFCC00"/>
+      <circle cx="746" cy="450" r="5" fill="#34C759"/>
+      <circle cx="766" cy="450" r="5" fill="#007AFF"/>
+      <circle cx="786" cy="450" r="5" fill="#AF52DE"/>
+      <text x="804" y="455" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="11" fill="#64748B">12 色 · 线宽 1–20 · Ctrl+Z 撤销</text>
+    </g>
+  </g>
+</svg>

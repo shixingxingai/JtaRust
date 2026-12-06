@@ -9,6 +9,15 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# 最小权限：CI 只读仓库内容
+permissions:
+  contents: read
+
+# 同一分支的新推送取消旧运行，节省 Actions 额度
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: fmt / clippy / test / arch / privacy

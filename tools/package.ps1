@@ -87,7 +87,13 @@ if (Get-Command cargo-cyclonedx -ErrorAction SilentlyContinue) {
     & cargo cyclonedx --manifest-path (Join-Path $root "Cargo.toml") --all
     if ($LASTEXITCODE -eq 0) {
         $sbom = Join-Path $root "bom.xml"
-        if (Test-Path $sbom) { Move-Item -Force $sbom (Join-Path $dist "bom.xml") }
+        if (Test-Path $sbom) {
+            Move-Item -Force $sbom (Join-Path $dist "bom.xml")
+        } else {
+            # 虚拟 workspace 下 cargo-cyclonedx --all 可能按 crate 输出，仓库根没有 bom.xml。
+            # 不阻断打包，但不要在 Release 说明里承诺 SBOM。
+            Write-Warning "SKIP SBOM：cargo cyclonedx 未在仓库根生成 bom.xml（可能按 crate 输出）。"
+        }
     } else {
         Write-Warning "SKIP SBOM：cargo cyclonedx 执行失败。"
     }
