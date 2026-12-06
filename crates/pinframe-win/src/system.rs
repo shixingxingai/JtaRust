@@ -45,9 +45,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IDI_APPLICATION, LoadIconW,
     MF_GRAYED, MF_STRING, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_COMMAND, WM_CONTEXTMENU, WM_HOTKEY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_COMMAND,
+    WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const HOTKEY_TEMP_ID: u32 = 0x7FFF;
@@ -517,10 +518,12 @@ fn tray_thread(
         RegisterClassW(&window_class);
         let name = wide(TRAY_CLASS);
         let hwnd = CreateWindowExW(
-            0,
+            // 0×0 的可见弹窗：SetForegroundWindow 对隐藏窗口会失败，
+            // 导致 TrackPopupMenu 刚弹出就被系统关掉（右键“没反应”）。
+            WS_EX_TOOLWINDOW,
             class.as_ptr(),
             name.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_POPUP,
             0,
             0,
             0,
@@ -530,6 +533,9 @@ fn tray_thread(
             0,
             std::ptr::null(),
         );
+        if hwnd != 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         hwnd_slot.store(hwnd as isize, Ordering::Release);
         if hwnd != 0 {
             let mut data: NOTIFYICONDATAW = std::mem::zeroed();
@@ -560,6 +566,7 @@ fn tray_thread(
                 sink((message.wParam & 0xFFFF) as u32);
             } else if message.message == TRAY_CALLBACK {
                 let low = (message.lParam & 0xFFFF) as u32;
+                tracing::debug!(low, icon = message.wParam, "tray callback");
                 if low == WM_RBUTTONUP
                     || low == WM_CONTEXTMENU
                     || low == WM_LBUTTONUP
@@ -591,7 +598,8 @@ fn tray_thread(
                     // 托盘菜单必须先拿到前台，否则 Windows 会在菜单弹出的同一瞬间
                     // 把它关掉（常见表现就是右键没反应）。TPM_RETURNCMD 直接返回
                     // 选中的命令，避免依赖弹出菜单消息的回传顺序。
-                    SetForegroundWindow(hwnd);
+                    let foreground = SetForegroundWindow(hwnd) != 0;
+                    tracing::debug!(foreground, x = cursor.x, y = cursor.y, "track tray popup");
                     let command = TrackPopupMenu(
                         popup,
                         TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
@@ -603,6 +611,7 @@ fn tray_thread(
                     );
                     let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
                     let _ = windows_sys::Win32::UI::WindowsAndMessaging::DestroyMenu(popup);
+                    tracing::info!(command, "tray menu returned");
                     if command != 0 {
                         sink(command as u32);
                     }

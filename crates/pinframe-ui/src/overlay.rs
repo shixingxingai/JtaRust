@@ -27,7 +27,7 @@ use winit::window::{CursorIcon, Window, WindowLevel};
 
 use pinframe_core::annotation::{
     AnnotationDoc, PALETTE_12, RECENT_COLORS_MAX, Shape, ShapeId, ShapeKind, ShapeStyle, Tool,
-    push_recent_color, shape_from_drag, smooth_points, text_bounds,
+    arrow_head, push_recent_color, shape_from_drag, smooth_points, text_bounds,
 };
 use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
 use pinframe_core::i18n::{Key as I18nKey, tr};
@@ -2568,20 +2568,25 @@ fn paint_shape(painter: &egui::Painter, shape: &Shape, ppp: f32) {
         ShapeKind::Line { start, end } | ShapeKind::Arrow { start, end } => {
             let a = pos2(to_pt(start.x as f32), to_pt(start.y as f32));
             let c = pos2(to_pt(end.x as f32), to_pt(end.y as f32));
-            painter.line_segment([a, c], stroke);
-            if matches!(shape.kind, ShapeKind::Arrow { .. }) {
-                let dx = c.x - a.x;
-                let dy = c.y - a.y;
-                let len = dx.hypot(dy);
-                if len > 1.0 {
-                    let head = (6.0 + shape.style.width as f32 * 1.4).min(len * 0.4) / ppp;
-                    let wing = head * 0.45;
-                    let ux = dx / len;
-                    let uy = dy / len;
-                    let base = pos2(c.x - ux * head, c.y - uy * head);
-                    painter.line_segment([c, pos2(base.x - uy * wing, base.y + ux * wing)], stroke);
-                    painter.line_segment([c, pos2(base.x + uy * wing, base.y - ux * wing)], stroke);
-                }
+            let head = if matches!(shape.kind, ShapeKind::Arrow { .. }) {
+                arrow_head(*start, *end, shape.style.width)
+            } else {
+                None
+            };
+            // 线画到三角底边，避免粗线从箭头尖端穿出；头部与导出共用 core 几何。
+            let line_end = head.map_or(c, |head| {
+                pos2(to_pt(head.base.x as f32), to_pt(head.base.y as f32))
+            });
+            painter.line_segment([a, line_end], stroke);
+            if let Some(head) = head {
+                let tip = pos2(to_pt(head.tip.x as f32), to_pt(head.tip.y as f32));
+                let left = pos2(to_pt(head.left.x as f32), to_pt(head.left.y as f32));
+                let right = pos2(to_pt(head.right.x as f32), to_pt(head.right.y as f32));
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip, left, right],
+                    stroke_color,
+                    egui::Stroke::NONE,
+                ));
             }
         }
         ShapeKind::Pen(points) | ShapeKind::Highlighter(points) => {

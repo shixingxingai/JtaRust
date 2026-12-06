@@ -603,6 +603,48 @@ fn shape_hits(shape: &Shape, p: PhysicalPoint, tolerance: i32) -> bool {
     }
 }
 
+/// 箭头头部几何：tip 在终点，base 是三角形底边中点，left/right 是两翼。
+///
+/// 预览（egui）与导出（tiny-skia）共用这一份计算，避免两边头部大小/方向不一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrowHead {
+    pub tip: PhysicalPoint,
+    pub base: PhysicalPoint,
+    pub left: PhysicalPoint,
+    pub right: PhysicalPoint,
+}
+
+pub fn arrow_head(start: PhysicalPoint, end: PhysicalPoint, width: u32) -> Option<ArrowHead> {
+    let dx = (end.x - start.x) as f32;
+    let dy = (end.y - start.y) as f32;
+    let length = dx.hypot(dy);
+    if length < 1.0 {
+        return None;
+    }
+    let unit = (dx / length, dy / length);
+    // 头部至少 8px、约线宽的 3 倍；短箭头限制在长度的 50% 内。
+    let head = (width.max(1) as f32 * 3.0).max(8.0).min(length * 0.5);
+    let wing = head * 0.55;
+    let base = PhysicalPoint::new(
+        (end.x as f32 - unit.0 * head).round() as i32,
+        (end.y as f32 - unit.1 * head).round() as i32,
+    );
+    let left = PhysicalPoint::new(
+        (base.x as f32 - unit.1 * wing).round() as i32,
+        (base.y as f32 + unit.0 * wing).round() as i32,
+    );
+    let right = PhysicalPoint::new(
+        (base.x as f32 + unit.1 * wing).round() as i32,
+        (base.y as f32 - unit.0 * wing).round() as i32,
+    );
+    Some(ArrowHead {
+        tip: end,
+        base,
+        left,
+        right,
+    })
+}
+
 fn line_endpoints(shape: &Shape) -> (PhysicalPoint, PhysicalPoint) {
     match &shape.kind {
         ShapeKind::Line { start, end } | ShapeKind::Arrow { start, end } => (*start, *end),
@@ -730,22 +772,44 @@ pub fn render_annotations(
             }
             ShapeKind::Line { .. } | ShapeKind::Arrow { .. } => {
                 let (start, end) = line_endpoints(shape);
-                let from = tiny_skia::Point::from_xy(
-                    start.x as f32 - clip_origin.x as f32,
-                    start.y as f32 - clip_origin.y as f32,
-                );
-                let to = tiny_skia::Point::from_xy(
-                    end.x as f32 - clip_origin.x as f32,
-                    end.y as f32 - clip_origin.y as f32,
-                );
+                let map = |point: PhysicalPoint| {
+                    tiny_skia::Point::from_xy(
+                        point.x as f32 - clip_origin.x as f32,
+                        point.y as f32 - clip_origin.y as f32,
+                    )
+                };
+                let head = if matches!(shape.kind, ShapeKind::Arrow { .. }) {
+                    arrow_head(start, end, shape.style.width)
+                } else {
+                    None
+                };
+                // 线画到三角底边，避免粗线从箭头尖端穿出。
+                let line_end = map(head.map_or(end, |head| head.base));
+                let from = map(start);
                 let mut path = PathBuilder::new();
                 path.move_to(from.x, from.y);
-                path.line_to(to.x, to.y);
+                path.line_to(line_end.x, line_end.y);
                 if let Some(path) = path.finish() {
                     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
                 }
-                if matches!(shape.kind, ShapeKind::Arrow { .. }) {
-                    draw_arrow_head(&mut pixmap, &paint, from, to, shape.style.width);
+                if let Some(head) = head {
+                    let tip = map(head.tip);
+                    let left = map(head.left);
+                    let right = map(head.right);
+                    let mut triangle = PathBuilder::new();
+                    triangle.move_to(tip.x, tip.y);
+                    triangle.line_to(left.x, left.y);
+                    triangle.line_to(right.x, right.y);
+                    triangle.close();
+                    if let Some(triangle) = triangle.finish() {
+                        pixmap.fill_path(
+                            &triangle,
+                            &paint,
+                            tiny_skia::FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
                 }
             }
             ShapeKind::Pen(points) | ShapeKind::Highlighter(points) => {
@@ -810,40 +874,6 @@ pub fn render_annotations(
         }
     }
     Ok(pixmap.take().to_vec())
-}
-
-fn draw_arrow_head(
-    pixmap: &mut Pixmap,
-    paint: &Paint,
-    from: tiny_skia::Point,
-    to: tiny_skia::Point,
-    width: u32,
-) {
-    let dx = to.x - from.x;
-    let dy = to.y - from.y;
-    let length = dx.hypot(dy);
-    if length < 1.0 {
-        return;
-    }
-    let unit = (dx / length, dy / length);
-    let head = (6.0 + width as f32 * 1.4).min(length * 0.4);
-    let wing = head * 0.45;
-    let base_x = to.x - unit.0 * head;
-    let base_y = to.y - unit.1 * head;
-    let mut path = PathBuilder::new();
-    path.move_to(to.x, to.y);
-    path.line_to(base_x - unit.1 * wing, base_y + unit.0 * wing);
-    path.line_to(base_x + unit.1 * wing, base_y - unit.0 * wing);
-    path.close();
-    if let Some(path) = path.finish() {
-        pixmap.fill_path(
-            &path,
-            paint,
-            tiny_skia::FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
 }
 
 // 文本光栅化参数来自 ShapeStyle + ShapeKind::Text，拆成结构体会多一次分配。
@@ -1295,6 +1325,46 @@ mod tests {
                 "包围盒仍要覆盖两个端点"
             );
         }
+    }
+
+    #[test]
+    fn arrow_head_is_visible_and_points_to_drag_end_in_all_directions() {
+        let start = PhysicalPoint::new(50, 50);
+        for end in [
+            PhysicalPoint::new(150, 50),
+            PhysicalPoint::new(50, 150),
+            PhysicalPoint::new(-50, 50),
+            PhysicalPoint::new(50, -50),
+            PhysicalPoint::new(150, 150),
+        ] {
+            let head = arrow_head(start, end, 3).expect("非零箭头必须有头部");
+            assert_eq!(head.tip, end, "箭头尖端必须在拖拽终点");
+            let dx = (end.x - start.x) as f32;
+            let dy = (end.y - start.y) as f32;
+            let len = dx.hypot(dy);
+            let ux = dx / len;
+            let uy = dy / len;
+            // 两翼在线的两侧，且底边中点在线段上、位于终点之前。
+            let cross_left =
+                ux * (head.left.y - head.base.y) as f32 - uy * (head.left.x - head.base.x) as f32;
+            let cross_right =
+                ux * (head.right.y - head.base.y) as f32 - uy * (head.right.x - head.base.x) as f32;
+            assert!(
+                cross_left * cross_right < 0.0,
+                "两翼必须在箭头轴线两侧：{head:?}"
+            );
+            let base_dist = ((head.base.x - start.x) as f32 * ux
+                + (head.base.y - start.y) as f32 * uy)
+                .hypot(0.0);
+            assert!(
+                base_dist > 0.0 && base_dist < len,
+                "底边必须在线段内部：{head:?}"
+            );
+            // 宽度 3 时头部至少 8px，保证不会被线宽吞掉。
+            let head_len = ((end.x - head.base.x) as f32).hypot((end.y - head.base.y) as f32);
+            assert!(head_len >= 7.0, "头部长度过小：{head:?}");
+        }
+        assert!(arrow_head(start, start, 3).is_none(), "零长度不产生头部");
     }
 
     #[test]

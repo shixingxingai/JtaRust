@@ -61,6 +61,10 @@ pub(crate) struct SettingsApp {
     renderer: Option<egui_wgpu::Renderer>,
     surface_lost: u32,
     rebuild_pending: bool,
+    /// 首帧是否已经 present。窗口刚创建时的 RedrawRequested 可能早于映射被丢弃，
+    /// 光靠 open() 里的一次 request_redraw 在 release 下会留下全白窗口。
+    painted: bool,
+    initial_redraws: u8,
 }
 
 impl SettingsApp {
@@ -78,6 +82,8 @@ impl SettingsApp {
             renderer: None,
             surface_lost: 0,
             rebuild_pending: false,
+            painted: false,
+            initial_redraws: 5,
         }
     }
 
@@ -107,6 +113,9 @@ impl SettingsApp {
         self.init(&window)?;
         // 从托盘/热键打开时也把窗口提到前台，避免设置窗藏在别的窗口后面。
         window.focus_window();
+        // 新窗口不会自动收到首帧 RedrawRequested：不主动请求的话，
+        // 设置页会停在全白的 surface 清除色，直到外部强制重绘。
+        window.request_redraw();
         self.window = Some(window);
         Ok(())
     }
@@ -157,6 +166,14 @@ impl SettingsApp {
                 .is_some_and(|window| window.is_visible() == Some(false))
         {
             return true;
+        }
+        // 首帧兜底：映射前发出的 request_redraw 可能被 winit 丢弃，
+        // 在 about_to_wait 里重试几次，直到 surface 真正 present 过。
+        if !self.painted && self.initial_redraws > 0 {
+            self.initial_redraws = self.initial_redraws.saturating_sub(1);
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
         }
         if self.egui.has_requested_repaint()
             && let Some(window) = self.window.as_ref()
@@ -576,6 +593,7 @@ impl SettingsApp {
         }
         queue.submit(Some(encoder.finish()));
         frame.present();
+        self.painted = true;
 
         if save {
             let view = self.options.view.clone();

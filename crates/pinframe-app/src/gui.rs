@@ -327,6 +327,7 @@ pub fn toggle_pins() -> bool {
     for entry in windows.values() {
         entry.window.set_cloaked(*hidden);
     }
+    tracing::info!(hidden = *hidden, pins = windows.len(), "托盘切换贴图显隐");
     *hidden
 }
 
