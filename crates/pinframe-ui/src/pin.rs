@@ -399,16 +399,21 @@ impl PinApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.focused = Some(window_id);
                 let pin = &mut self.pins[index];
-                pin.cursor = (position.x as i32, position.y as i32);
+                // `CursorMoved.position` 是相对窗口左上角的物理坐标；窗口一旦跟着
+                // 鼠标移动，这个局部坐标会被“抵消”，直接用它会越拖越慢。拖拽时换算成
+                // 屏幕坐标再求增量。
+                let local = (position.x.round() as i32, position.y.round() as i32);
+                pin.cursor = local;
                 pin.hover = true;
                 if let Some(grab) = pin.drag {
-                    let dx = pin.cursor.0 - grab.0;
-                    let dy = pin.cursor.1 - grab.1;
+                    let global = (pin.rect.x + local.0, pin.rect.y + local.1);
+                    let dx = global.0 - grab.0;
+                    let dy = global.1 - grab.1;
                     let moved = pin.rect.offset(dx, dy);
                     pin.window
                         .set_outer_position(PhysicalPosition::new(moved.x, moved.y));
                     pin.rect = moved;
-                    pin.drag = Some(pin.cursor);
+                    pin.drag = Some(global);
                     pin.mark_dirty();
                 }
                 pin.window.request_redraw();
@@ -421,6 +426,14 @@ impl PinApp {
                 self.pins[index].modifiers = modifiers.state();
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                tracing::trace!(
+                    ?window_id,
+                    ?state,
+                    ?button,
+                    consumed,
+                    click_through = self.pins[index].click_through,
+                    "贴图鼠标按键"
+                );
                 if consumed {
                     return false;
                 }
@@ -452,7 +465,7 @@ impl PinApp {
                                 CursorIcon::Grab
                             });
                         } else if !pin.click_through {
-                            pin.drag = Some(pin.cursor);
+                            pin.drag = Some((pin.rect.x + pin.cursor.0, pin.rect.y + pin.cursor.1));
                             pin.window.set_cursor(CursorIcon::Grabbing);
                         }
                     }
@@ -644,7 +657,9 @@ struct Pin {
     /// 穿透时鼠标进入左上热区后临时关闭穿透，离开窗口再恢复（PIN-08）。
     hotspot_armed: bool,
     hover: bool,
+    /// 最近一次鼠标位置（窗口局部物理坐标）。
     cursor: (i32, i32),
+    /// 拖拽起点（屏幕物理坐标）；窗口移动时局部坐标会被抵消，必须用屏幕坐标求增量。
     drag: Option<(i32, i32)>,
     last_click: Option<Instant>,
     zoom_at: Option<Instant>,
@@ -967,66 +982,65 @@ impl Pin {
         let mut rotate = false;
         let mut delta_opacity = 0.0_f32;
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                let painter = ui.painter().clone();
-                if self.shadow {
-                    painter.rect_filled(
-                        image.expand(3.0),
-                        4.0,
-                        Color32::from_rgba_premultiplied(0, 0, 0, (70.0 * opacity) as u8),
-                    );
-                }
-                painter.image(
-                    self.texture.id(),
-                    image,
-                    self.rotation.uv(),
-                    Color32::from_rgba_premultiplied(255, 255, 255, (255.0 * opacity) as u8),
-                );
-                painter.rect_stroke(
-                    image,
-                    0.0,
-                    egui::Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_premultiplied(255, 255, 255, 180),
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-                if self.click_through {
-                    // 24×24 切回热区（PIN-08）：穿透时唯一可点的地方。
-                    let hot = Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 24.0));
-                    painter.rect_filled(hot, 4.0, Color32::from_rgba_premultiplied(0, 0, 0, 90));
-                    painter.text(
-                        hot.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "↖",
-                        FontId::proportional(13.0),
-                        Color32::WHITE,
-                    );
-                }
-                if self
-                    .zoom_at
-                    .is_some_and(|at| at.elapsed().as_millis() < 800)
-                {
-                    let text = format!("{}%", (self.scale * 100.0).round() as u32);
-                    let galley =
-                        painter.layout_no_wrap(text, FontId::proportional(14.0), Color32::WHITE);
-                    let size = galley.size();
-                    let origin = pos2((width - size.x) / 2.0, 4.0);
-                    painter.rect_filled(
-                        Rect::from_min_size(origin, size).expand(4.0),
-                        4.0,
-                        Color32::from_rgba_premultiplied(0, 0, 0, 180),
-                    );
-                    painter.galley(origin, galley, Color32::WHITE);
-                }
-            });
+        // 直接画在背景层：不要用 CentralPanel。CentralPanel 会注册一个覆盖整窗的
+        // 交互层，egui-winit 因此在任何位置都会把鼠标按下标记为 consumed，贴图就拖不动了。
+        let painter = ctx.layer_painter(egui::LayerId::background());
+
+        if self.shadow {
+            painter.rect_filled(
+                image.expand(3.0),
+                4.0,
+                Color32::from_rgba_premultiplied(0, 0, 0, (70.0 * opacity) as u8),
+            );
+        }
+        painter.image(
+            self.texture.id(),
+            image,
+            self.rotation.uv(),
+            Color32::from_rgba_premultiplied(255, 255, 255, (255.0 * opacity) as u8),
+        );
+        painter.rect_stroke(
+            image,
+            0.0,
+            egui::Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_premultiplied(255, 255, 255, 180),
+            ),
+            egui::StrokeKind::Inside,
+        );
+        if self.click_through {
+            // 24×24 切回热区（PIN-08）：穿透时唯一可点的地方。
+            let hot = Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 24.0));
+            painter.rect_filled(hot, 4.0, Color32::from_rgba_premultiplied(0, 0, 0, 90));
+            painter.text(
+                hot.center(),
+                egui::Align2::CENTER_CENTER,
+                "↖",
+                FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+        }
+        if self
+            .zoom_at
+            .is_some_and(|at| at.elapsed().as_millis() < 800)
+        {
+            let text = format!("{}%", (self.scale * 100.0).round() as u32);
+            let galley = painter.layout_no_wrap(text, FontId::proportional(14.0), Color32::WHITE);
+            let size = galley.size();
+            let origin = pos2((width - size.x) / 2.0, 4.0);
+            painter.rect_filled(
+                Rect::from_min_size(origin, size).expand(4.0),
+                4.0,
+                Color32::from_rgba_premultiplied(0, 0, 0, 180),
+            );
+            painter.galley(origin, galley, Color32::WHITE);
+        }
 
         if self.hover && !self.click_through {
             egui::Area::new(egui::Id::new(("pin-toolbar", self.key)))
                 .fixed_pos(pos2(6.0, (height - 30.0).max(0.0)))
                 .order(egui::Order::Foreground)
+                .movable(false)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style())
                         .inner_margin(egui::Margin::symmetric(4, 2))

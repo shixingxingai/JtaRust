@@ -1429,101 +1429,102 @@ impl Overlay {
             )
         });
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                let painter = ui.painter().clone();
-                if let Some(texture) = self.preview_texture.as_ref().or(self.texture.as_ref()) {
-                    painter.image(
-                        texture.id(),
-                        screen,
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
+        // 只把覆盖层画在背景层，不创建 CentralPanel。CentralPanel 会注册一个
+        // 覆盖整屏的可交互 Area，egui-winit 因此会把所有鼠标按下都标记为 consumed，
+        // 选区拖拽就会被 egui 抢走；工具条仍由独立的 Area 处理。
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        {
+            if let Some(texture) = self.preview_texture.as_ref().or(self.texture.as_ref()) {
+                painter.image(
+                    texture.id(),
+                    screen,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
 
-                let dim = Color32::from_rgba_premultiplied(0, 0, 0, DIM_ALPHA);
-                match selection_pt {
-                    Some(sel) => {
-                        let sel = sel.intersect(screen);
-                        for rect in [
-                            Rect::from_min_max(screen.min, pos2(screen.max.x, sel.min.y)),
-                            Rect::from_min_max(pos2(screen.min.x, sel.max.y), screen.max),
-                            Rect::from_min_max(
-                                pos2(screen.min.x, sel.min.y),
-                                pos2(sel.min.x, sel.max.y),
-                            ),
-                            Rect::from_min_max(
-                                pos2(sel.max.x, sel.min.y),
-                                pos2(screen.max.x, sel.max.y),
-                            ),
-                        ] {
-                            if rect.width() > 0.0 && rect.height() > 0.0 {
-                                painter.rect_filled(rect, 0.0, dim);
-                            }
+            let dim = Color32::from_rgba_premultiplied(0, 0, 0, DIM_ALPHA);
+            match selection_pt {
+                Some(sel) => {
+                    let sel = sel.intersect(screen);
+                    for rect in [
+                        Rect::from_min_max(screen.min, pos2(screen.max.x, sel.min.y)),
+                        Rect::from_min_max(pos2(screen.min.x, sel.max.y), screen.max),
+                        Rect::from_min_max(
+                            pos2(screen.min.x, sel.min.y),
+                            pos2(sel.min.x, sel.max.y),
+                        ),
+                        Rect::from_min_max(
+                            pos2(sel.max.x, sel.min.y),
+                            pos2(screen.max.x, sel.max.y),
+                        ),
+                    ] {
+                        if rect.width() > 0.0 && rect.height() > 0.0 {
+                            painter.rect_filled(rect, 0.0, dim);
                         }
-                        draw_selection(&painter, sel, to_pt(BORDER as f32), ppp);
                     }
-                    None => {
-                        painter.rect_filled(screen, 0.0, dim);
-                    }
+                    draw_selection(&painter, sel, to_pt(BORDER as f32), ppp);
                 }
+                None => {
+                    painter.rect_filled(screen, 0.0, dim);
+                }
+            }
 
-                for shape in self.doc.shapes() {
-                    if self
-                        .shape_preview
-                        .as_ref()
-                        .is_some_and(|preview| preview.id == shape.id)
-                    {
-                        continue;
-                    }
-                    paint_shape(&painter, shape, ppp);
+            for shape in self.doc.shapes() {
+                if self
+                    .shape_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.id == shape.id)
+                {
+                    continue;
                 }
-                if let Some(preview) = self.shape_preview.as_ref() {
-                    paint_shape(&painter, preview, ppp);
+                paint_shape(&painter, shape, ppp);
+            }
+            if let Some(preview) = self.shape_preview.as_ref() {
+                paint_shape(&painter, preview, ppp);
+            }
+            if let Some(draw) = self.draw.as_ref() {
+                let end = PhysicalPoint::new(self.cursor.0, self.cursor.1);
+                if let Some(shape) = shape_from_drag(
+                    draw.tool,
+                    PhysicalPoint::new(draw.start.0, draw.start.1),
+                    end,
+                    self.style,
+                    self.doc.numbering() + 1,
+                    self.options.font.as_deref(),
+                    None,
+                ) {
+                    paint_shape(&painter, &shape, ppp);
+                } else if matches!(draw.tool, Tool::Pen | Tool::Highlighter) {
+                    let preview = Shape {
+                        id: pinframe_core::annotation::ShapeId(0),
+                        kind: if draw.tool == Tool::Pen {
+                            ShapeKind::Pen(draw.points.clone())
+                        } else {
+                            ShapeKind::Highlighter(draw.points.clone())
+                        },
+                        style: self.style,
+                        bounds: points_bounds(&draw.points, self.style.width),
+                    };
+                    paint_shape(&painter, &preview, ppp);
                 }
-                if let Some(draw) = self.draw.as_ref() {
-                    let end = PhysicalPoint::new(self.cursor.0, self.cursor.1);
-                    if let Some(shape) = shape_from_drag(
-                        draw.tool,
-                        PhysicalPoint::new(draw.start.0, draw.start.1),
-                        end,
-                        self.style,
-                        self.doc.numbering() + 1,
-                        self.options.font.as_deref(),
-                        None,
-                    ) {
-                        paint_shape(&painter, &shape, ppp);
-                    } else if matches!(draw.tool, Tool::Pen | Tool::Highlighter) {
-                        let preview = Shape {
-                            id: pinframe_core::annotation::ShapeId(0),
-                            kind: if draw.tool == Tool::Pen {
-                                ShapeKind::Pen(draw.points.clone())
-                            } else {
-                                ShapeKind::Highlighter(draw.points.clone())
-                            },
-                            style: self.style,
-                            bounds: points_bounds(&draw.points, self.style.width),
-                        };
-                        paint_shape(&painter, &preview, ppp);
-                    }
-                }
+            }
 
-                let selected_shape = self.shape_preview.as_ref().or_else(|| {
-                    self.selected
-                        .and_then(|id| self.doc.shapes().iter().find(|shape| shape.id == id))
-                });
-                if let Some(shape) = selected_shape {
-                    paint_handles(&painter, shape.bounds, ppp);
-                }
-
-                self.paint_crosshair(&painter, ppp);
-                self.paint_magnifier(&painter, ppp);
-                if let Some(local) = selection {
-                    self.paint_size_label(&painter, local, ppp);
-                }
-                self.paint_cursor_label(&painter, ppp);
+            let selected_shape = self.shape_preview.as_ref().or_else(|| {
+                self.selected
+                    .and_then(|id| self.doc.shapes().iter().find(|shape| shape.id == id))
             });
+            if let Some(shape) = selected_shape {
+                paint_handles(&painter, shape.bounds, ppp);
+            }
+
+            self.paint_crosshair(&painter, ppp);
+            self.paint_magnifier(&painter, ppp);
+            if let Some(local) = selection {
+                self.paint_size_label(&painter, local, ppp);
+            }
+            self.paint_cursor_label(&painter, ppp);
+        }
 
         self.paint_toolbar(ctx, selection, ppp);
     }
@@ -1694,6 +1695,7 @@ impl Overlay {
         egui::Area::new(egui::Id::new("pinframe-toolbar"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
+            .movable(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .inner_margin(egui::Margin::symmetric(6, 4))
@@ -1870,6 +1872,7 @@ impl Overlay {
                 editor.origin.1 as f32 / ppp,
             ))
             .order(egui::Order::Foreground)
+            .movable(false)
             .show(ctx, |ui| {
                 let response = ui.text_edit_singleline(&mut editor.value);
                 response.request_focus();
