@@ -235,6 +235,9 @@ pub(crate) struct PinApp {
     by_window: HashMap<WindowId, usize>,
     keys: HashMap<WindowId, u64>,
     focused: Option<WindowId>,
+    /// 最近一次被提升到置顶层最前面的贴图。点击同一张时不重复 SetWindowPos，
+    /// 避免透明分层窗口反复重组导致整屏闪烁。
+    last_raised: Option<WindowId>,
     next_key: u64,
     /// 覆盖层刚关闭时，Windows 可能把同一个 Esc 再投给新获得焦点的贴图窗口；
     /// 在这段时间内忽略 Esc，避免「取消截图顺手关掉一张贴图」。
@@ -250,6 +253,7 @@ impl PinApp {
             by_window: HashMap::new(),
             keys: HashMap::new(),
             focused: None,
+            last_raised: None,
             next_key: 1,
             esc_blocked_until: Instant::now(),
         }
@@ -280,6 +284,9 @@ impl PinApp {
         self.by_window.remove(&id);
         if self.focused == Some(id) {
             self.focused = None;
+        }
+        if self.last_raised == Some(id) {
+            self.last_raised = None;
         }
         // 索引变了，重建映射。
         self.by_window.clear();
@@ -383,6 +390,8 @@ impl PinApp {
             self.by_window.insert(id, self.pins.len());
             self.keys.insert(id, key);
             self.pins.push(pin);
+            // 新窗口刚创建时是置顶层最后一员，后续点击它不必再提升。
+            self.last_raised = Some(id);
         }
     }
 
@@ -414,6 +423,7 @@ impl PinApp {
                 // 鼠标移动，这个局部坐标会被“抵消”，直接用它会越拖越慢。拖拽时换算成
                 // 屏幕坐标再求增量。
                 let local = (position.x.round() as i32, position.y.round() as i32);
+                let was_hover = pin.hover;
                 pin.cursor = local;
                 pin.hover = true;
                 if let Some(grab) = pin.drag {
@@ -427,7 +437,11 @@ impl PinApp {
                     pin.drag = Some(global);
                     pin.mark_dirty();
                 }
-                pin.window.request_redraw();
+                // 指针移动本身不需要重画静态图片；只有从外部进入时才需要
+                // 把悬停工具条画出来。工具条按钮的 hover 由 egui 自己请求重绘。
+                if !was_hover {
+                    pin.window.request_redraw();
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.pins[index].hover = false;
@@ -451,11 +465,17 @@ impl PinApp {
                 self.focused = Some(window_id);
                 let mut should_remove = false;
                 let pin = &mut self.pins[index];
-                if matches!(state, ElementState::Pressed) {
-                    // 点击提升层级，但不 SetForegroundWindow（不抢焦点，§5.4）。
+                if matches!(state, ElementState::Pressed)
+                    && matches!(button, MouseButton::Left)
+                    && self.last_raised != Some(window_id)
+                {
+                    // 只对左键选择提升层级，且同一张已置顶时不重复 SetWindowPos；
+                    // 不 SetForegroundWindow（不抢焦点，§5.4）。
+                    tracing::trace!(?window_id, "贴图提升 z 序");
                     if let Some(host) = self.options.host.as_ref() {
                         host.raise(pin.key);
                     }
+                    self.last_raised = Some(window_id);
                 }
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
@@ -580,9 +600,10 @@ impl PinApp {
     }
 
     pub(crate) fn tick(&mut self) {
-        let wants_redraw = self.pins.iter().any(|pin| pin.egui.has_requested_repaint());
-        if wants_redraw {
-            for pin in &self.pins {
+        // 只重绘真正请求了 repaint 的贴图。之前任一贴图请求重绘会唤醒全部贴图，
+        // 多张透明置顶层同时重绘会在屏幕上形成可见闪烁。
+        for pin in &self.pins {
+            if pin.egui.has_requested_repaint() {
                 pin.window.request_redraw();
             }
         }

@@ -15,11 +15,11 @@ use windows_sys::Win32::UI::Input::Ime::{
     ImmSetCompositionWindow,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+    IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const CFS_FORCE_POSITION: u32 = 0x20;
@@ -126,15 +126,18 @@ impl WindowExt for WinWindow {
 
     fn raise(&self) {
         // 只在置顶层内部重排 z 序，不调用 SetForegroundWindow。
+        // 用 HWND_TOP 而不是再次 HWND_TOPMOST：后者会重新声明置顶属性，
+        // 透明分层窗口会因此整窗重组，表现为点击贴图时闪一下。
+        // SWP_NOREDRAW 让 z 序调整只走 DWM 合成，不触发 WM_PAINT 重绘。
         unsafe {
             SetWindowPos(
                 self.hwnd,
-                HWND_TOPMOST,
+                HWND_TOP,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW,
             );
         }
     }
