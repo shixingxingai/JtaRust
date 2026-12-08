@@ -3,7 +3,7 @@
 
 #define AppName "Pinframe"
 #ifndef AppVersion
-  #define AppVersion "1.1.1"
+  #define AppVersion "1.2.0"
 #endif
 #define AppPublisher "Pinframe contributors"
 #define AppExeName "pinframe.exe"

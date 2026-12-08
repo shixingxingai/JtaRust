@@ -20,7 +20,7 @@
 Freeze the screen with `F1`, annotate, and copy; pin clipboard images with `F3`.
 No account, no telemetry, no network access. Portable build available.
 
-> 当前发布：**1.1.1**（2026-12-08）。规格书修订 v0.6，变更见 [CHANGELOG.md](CHANGELOG.md)。
+> 当前发布：**1.2.0**（2026-12-08）。规格书修订 v0.6，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 为什么是 Pinframe
 
@@ -102,10 +102,10 @@ cargo build
 cargo run -p pinframe-app
 
 # release 打包（建议 pwsh 7）
-.\tools\package.ps1 -Version 1.1.1 -NoSign -Targets x86_64-pc-windows-msvc
+.\tools\package.ps1 -Version 1.2.0 -NoSign -Targets x86_64-pc-windows-msvc
 ```
 
-产物在 `dist\`：`pinframe-x64.exe`、`Pinframe-1.1.1-portable-x64.zip`、`SHA256SUMS.txt`。
+产物在 `dist\`：`pinframe-x64.exe`、`Pinframe-1.2.0-portable-x64.zip`、`SHA256SUMS.txt`。
 
 提交前门禁：
 

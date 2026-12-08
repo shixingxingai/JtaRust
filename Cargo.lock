@@ -1462,7 +1462,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pinframe-app"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -1483,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "pinframe-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "ab_glyph",
  "jpeg-encoder",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "pinframe-platform"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "pinframe-core",
  "raw-window-handle",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "pinframe-ui"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "egui",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "pinframe-win"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "pinframe-core",
  "pinframe-platform",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "pinframe-xtask"
-version = "1.1.1"
+version = "1.2.0"
 
 [[package]]
 name = "pkg-config"
