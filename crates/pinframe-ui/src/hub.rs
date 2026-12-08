@@ -26,6 +26,10 @@ use crate::overlay::{FrozenFrame, Outcome, Overlay, OverlayOptions};
 use crate::pin::{PinApp, PinImage, PinOptions};
 use crate::settings::{SettingsApp, SettingsOptions};
 
+/// 覆盖层/贴图/设置全部空闲后，等待多久释放隐藏窗口与共享 GPU。
+/// 取值兼顾「连续截图仍复用」与「长时间挂机不占显存/私有内存」。
+const IDLE_RELEASE: Duration = Duration::from_secs(60);
+
 /// 从任意线程投递给 UI 主线程的命令。
 pub enum UiCommand {
     Overlay(Box<OverlayJob>),
@@ -79,6 +83,8 @@ pub struct Hub {
     overlay_reply: Option<Sender<Result<Outcome>>>,
     pins: Option<PinApp>,
     settings: Option<SettingsApp>,
+    /// 所有视图都空闲的起始时间；用于延迟回收 GPU 与隐藏窗口。
+    idle_since: Option<Instant>,
 }
 
 impl Hub {
@@ -172,14 +178,10 @@ impl Hub {
 }
 
 impl ApplicationHandler<UiCommand> for Hub {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        info!("UI 事件循环就绪（单循环 + 多窗口）");
-        if self.overlay.is_none() {
-            match Overlay::prewarm(event_loop) {
-                Ok(overlay) => self.overlay = Some(overlay),
-                Err(err) => warn!(%err, "覆盖层预创建失败，将在首次截图时现场创建"),
-            }
-        }
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
+        // 不在启动阶段预创建覆盖层/GPU：冷启动内存优先，首次 F1 时按需创建。
+        // 覆盖层首帧在隐藏窗口里渲染完成后再显示，因此也没有白闪。
+        info!("UI 事件循环就绪（单循环 + 多窗口，资源按需创建）");
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: UiCommand) {
@@ -261,14 +263,46 @@ impl ApplicationHandler<UiCommand> for Hub {
         if self.settings.as_mut().is_some_and(SettingsApp::tick) {
             self.settings = None;
         }
+
         // 穿透热区与位置持久化需要 50 ms 级轮询；其余时间保持 Wait，不空转。
-        if self.pins.as_ref().is_some_and(PinApp::needs_poll) {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(50),
-            ));
+        let mut next_wake = self
+            .pins
+            .as_ref()
+            .is_some_and(PinApp::needs_poll)
+            .then(|| Instant::now() + Duration::from_millis(50));
+
+        // 空闲回收：没有任何视图在用 GPU 时，延迟释放隐藏覆盖层与共享设备，
+        // 避免常驻进程在截图结束后长期占用显存/Private Bytes。
+        let idle = self
+            .overlay
+            .as_ref()
+            .is_none_or(|overlay| !overlay.is_active())
+            && self.overlay_reply.is_none()
+            && self.pins.is_none()
+            && self.settings.is_none();
+        let has_cached_gpu = self.overlay.is_some() || crate::overlay::has_gpu();
+        if idle && has_cached_gpu {
+            let since = *self.idle_since.get_or_insert_with(Instant::now);
+            let deadline = since + IDLE_RELEASE;
+            if Instant::now() >= deadline {
+                self.overlay = None;
+                crate::overlay::release_gpu();
+                self.idle_since = None;
+                info!(
+                    seconds = IDLE_RELEASE.as_secs(),
+                    "空闲超时，已释放覆盖层窗口与 GPU 资源"
+                );
+            } else {
+                next_wake = Some(next_wake.map_or(deadline, |wake| wake.min(deadline)));
+            }
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            self.idle_since = None;
         }
+
+        event_loop.set_control_flow(match next_wake {
+            Some(wake) => ControlFlow::WaitUntil(wake),
+            None => ControlFlow::Wait,
+        });
     }
 }
 

@@ -21,14 +21,15 @@ pub use system::{
 pub use window::WinWindow;
 
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
 use pinframe_platform::{
     Autostart, CaptureBackend, CapturePreference, CaptureSender, CapturedFrame, ClipboardImage,
-    HotkeyId, HotkeyManager, KeyCombo, MonitorInfo, PlatformError, Pointer, RawImage, Result,
-    ScreenCapture, WindowId,
+    HotkeyId, HotkeyManager, ImageSender, KeyCombo, MonitorInfo, PlatformError, Pointer, RawImage,
+    Result, ScreenCapture, WindowId,
 };
 use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, LPARAM, POINT, RECT, TRUE};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -59,6 +60,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// `MONITORINFOF_PRIMARY`。windows-sys 0.52 没导出这个常量，按月 SDK 的定义手写。
 const MONITORINFOF_PRIMARY: u32 = 1;
 
+/// 抓屏设备空闲多久后释放（与 UI 侧覆盖层/GPU 的空闲回收保持一致）。
+const WGC_IDLE_RELEASE: Duration = Duration::from_secs(60);
+
 /// `CF_DIBV5`（wingdi.h 里固定为 17）。单独开 `Win32_System_Ole` feature 只为拿一个
 /// u16 常量不值得，这里直接写值。
 const CF_DIBV5: u32 = 17;
@@ -78,8 +82,13 @@ static DPI_AWARE: Once = Once::new();
 ///
 /// 规格 §10.1 计划内嵌 Noto Sans SC，但 `assets/` 目前是空的；先用系统 SimHei
 /// （Windows 10 起自带），M3 换内嵌字体时只动这一个函数与 `assets/`。
-pub fn system_cjk_font() -> Option<Arc<[u8]>> {
-    static FONT: OnceLock<Option<Arc<[u8]>>> = OnceLock::new();
+///
+/// 返回进程生命周期的只读切片：字体约 10 MB，每个 egui `Context`（覆盖层/设置/每张贴图）
+/// 都通过 `FontData::from_static` 借用同一份字节，避免按窗口重复拷贝。
+pub fn system_cjk_font() -> Option<&'static [u8]> {
+    // 用 `Box<[u8]>` 静态缓存而不是 Arc：字节只读且进程内唯一，
+    // 各窗口借用同一份数据，不做 per-context 拷贝。
+    static FONT: OnceLock<Option<Box<[u8]>>> = OnceLock::new();
     FONT.get_or_init(|| {
         let windir = std::env::var_os("WINDIR")?;
         let fonts = std::path::Path::new(&windir).join("Fonts");
@@ -91,10 +100,10 @@ pub fn system_cjk_font() -> Option<Arc<[u8]>> {
                 std::fs::read(&path)
                     .ok()
                     .filter(|bytes| !bytes.is_empty())
-                    .map(Arc::from)
+                    .map(Vec::into_boxed_slice)
             })
     })
-    .clone()
+    .as_deref()
 }
 
 /// 当前光标位置（`Pointer` trait 的无状态便捷入口，给 M5 装配层用）。
@@ -210,8 +219,12 @@ impl Adaptive {
 pub struct WinBackend {
     options: WinOptions,
     adaptive: Arc<Adaptive>,
-    /// 第一次抓取 / 预热时才创建，避免只跑 `--version` 也起线程。
-    wgc: Arc<OnceLock<Arc<wgc::WgcWorker>>>,
+    /// 第一次抓取 / 预热时才创建；空闲超时后释放，下一次抓取再重建。
+    wgc: Arc<Mutex<Option<Arc<wgc::WgcWorker>>>>,
+    /// 抓取代际：每次取 `worker()` 递增；空闲看门狗据此判断期间是否有新抓取。
+    wgc_generation: Arc<AtomicU64>,
+    /// 同一时间只允许一个空闲看门狗线程。
+    wgc_watchdog: Arc<AtomicBool>,
     /// PNG 补写线程。CLI 退出前要 join，否则进程结束时线程被杀、剪贴板里没有 PNG。
     png_writer: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
@@ -235,7 +248,9 @@ impl WinBackend {
         Self {
             options,
             adaptive: Arc::new(Adaptive::default()),
-            wgc: Arc::new(OnceLock::new()),
+            wgc: Arc::new(Mutex::new(None)),
+            wgc_generation: Arc::new(AtomicU64::new(0)),
+            wgc_watchdog: Arc::new(AtomicBool::new(false)),
             png_writer: Arc::new(Mutex::new(None)),
         }
     }
@@ -248,37 +263,70 @@ impl WinBackend {
         self.options
     }
 
-    /// 阻塞预热 WGC。CLI 与启动阶段调用；GUI 用 `prewarm_async`，别卡住首帧。
+    /// 阻塞预热 WGC（CLI 一次性进程用；GUI 常驻进程按需初始化，不在启动阶段预热）。
     pub fn warm_up(&self) -> std::result::Result<(), String> {
         self.worker().warm()
     }
 
-    /// 后台预热：把 150 ms 的冷启动成本挪出热键路径（§9.1）。
-    pub fn prewarm_async(&self) {
-        let backend = self.clone();
-        let spawned = std::thread::Builder::new()
-            .name("pinframe-wgc-warm".into())
-            .spawn(move || {
-                let started = Instant::now();
-                match backend.worker().warm() {
-                    Ok(()) => tracing::info!(
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        "WGC 预热完成"
-                    ),
-                    Err(err) => {
-                        tracing::warn!(%err, "WGC 不可用，抓取将走 GDI")
-                    }
-                }
-            });
-        if let Err(err) = spawned {
-            tracing::warn!(%err, "无法创建 WGC 预热线程");
-        }
+    fn worker(&self) -> Arc<wgc::WgcWorker> {
+        // 代际递增发生在取 worker 时：空闲看门狗睡眠期间只要有新抓取，
+        // 就不会误释放仍在使用的设备。
+        self.wgc_generation.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self
+            .wgc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get_or_insert_with(|| Arc::new(wgc::WgcWorker::start()))
+            .clone()
     }
 
-    fn worker(&self) -> Arc<wgc::WgcWorker> {
-        self.wgc
-            .get_or_init(|| Arc::new(wgc::WgcWorker::start()))
-            .clone()
+    /// 一次抓取结束后启动空闲看门狗：`WGC_IDLE_RELEASE` 内没有新抓取就释放
+    /// WGC 线程与 D3D11 设备，避免常驻进程长期占用几十 MB 私有内存。
+    fn schedule_wgc_idle_release(&self) {
+        if self.wgc_watchdog.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let wgc = self.wgc.clone();
+        let generation = self.wgc_generation.clone();
+        let watchdog = self.wgc_watchdog.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pinframe-wgc-idle".into())
+            .spawn(move || {
+                // 每 10 秒核对一次代际：期间有新抓取就重新计时，连续空闲
+                // `WGC_IDLE_RELEASE` 后才释放设备（避免把刚用过的设备拆掉重建）。
+                let mut observed = generation.load(Ordering::Acquire);
+                let mut idle = Duration::ZERO;
+                loop {
+                    std::thread::sleep(Duration::from_secs(10));
+                    let current = generation.load(Ordering::Acquire);
+                    if current != observed {
+                        observed = current;
+                        idle = Duration::ZERO;
+                        continue;
+                    }
+                    idle += Duration::from_secs(10);
+                    if idle >= WGC_IDLE_RELEASE {
+                        let released = wgc
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take()
+                            .is_some();
+                        if released {
+                            tracing::info!(
+                                seconds = WGC_IDLE_RELEASE.as_secs(),
+                                "WGC 空闲超时，已释放抓屏设备"
+                            );
+                        }
+                        break;
+                    }
+                }
+                watchdog.store(false, Ordering::Release);
+            });
+        if let Err(err) = spawned {
+            tracing::debug!(%err, "无法创建 WGC 空闲看门狗线程");
+            self.wgc_watchdog.store(false, Ordering::Release);
+        }
     }
 
     /// 同步抓取整个虚拟桌面。**只给捕获线程和测试用**；上层走 `request_virtual_desktop`。
@@ -416,6 +464,7 @@ impl ScreenCapture for WinBackend {
                 }
                 // 接收方可能已经放弃等待（超时退出），发送失败不算错误。
                 let _ = tx.send(result);
+                backend.schedule_wgc_idle_release();
             })
             .map_err(|err| PlatformError::Os(format!("创建捕获线程失败：{err}")))?;
         Ok(())
@@ -423,6 +472,21 @@ impl ScreenCapture for WinBackend {
 
     fn request_window(&self, _id: WindowId, _tx: CaptureSender) -> Result<()> {
         Err(PlatformError::NotImplemented("窗口抓取"))
+    }
+
+    fn request_region(&self, region: PhysicalRect, tx: ImageSender) -> Result<()> {
+        let backend = self.clone();
+        std::thread::Builder::new()
+            .name("pinframe-region".into())
+            .spawn(move || {
+                let result = backend
+                    .capture_virtual_desktop_sync()
+                    .and_then(|frame| crop_frame(&frame, region));
+                let _ = tx.send(result);
+                backend.schedule_wgc_idle_release();
+            })
+            .map_err(|err| PlatformError::Os(format!("创建区域捕获线程失败：{err}")))?;
+        Ok(())
     }
 }
 
@@ -1218,6 +1282,30 @@ fn encode_png(image: &RawImage) -> std::result::Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// 从虚拟桌面帧中裁剪一个严格位于范围内的矩形。
+///
+/// 长截图要求固定视口：调用方传入的 `region` 必须完整落在帧内，
+/// 否则静默裁剪会让后续帧尺寸漂移，重叠检测随之失效。
+fn crop_frame(frame: &CapturedFrame, region: PhysicalRect) -> Result<RawImage> {
+    if !frame.bounds().contains_rect(region) {
+        return Err(PlatformError::Os(format!(
+            "区域 {region} 超出抓取范围 {}",
+            frame.bounds()
+        )));
+    }
+    let src_stride = frame.width as usize * 4;
+    let row_bytes = region.width as usize * 4;
+    let x = (region.x - frame.origin_x) as usize;
+    let mut rgba = Vec::with_capacity(row_bytes * region.height as usize);
+    for row in 0..region.height as usize {
+        let y = (region.y - frame.origin_y) as usize + row;
+        let start = y * src_stride + x * 4;
+        rgba.extend_from_slice(&frame.rgba[start..start + row_bytes]);
+    }
+    RawImage::from_rgba(region.width, region.height, rgba)
+        .ok_or_else(|| PlatformError::Os("区域裁剪结果长度不一致".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,6 +1315,45 @@ mod tests {
             .flatten()
             .collect();
         wgc::MonitorPixels::new(rect, rgba)
+    }
+
+    #[test]
+    fn crops_region_from_virtual_desktop_frame() {
+        // 3×2 帧：每个像素存 (x, y) 便于校验偏移。
+        let mut rgba = Vec::new();
+        for y in 0..2u8 {
+            for x in 0..3u8 {
+                rgba.extend_from_slice(&[x, y, 0, 255]);
+            }
+        }
+        let frame = CapturedFrame {
+            width: 3,
+            height: 2,
+            origin_x: -1,
+            origin_y: 10,
+            rgba: Arc::from(rgba.into_boxed_slice()),
+            monitors: Vec::new(),
+            backend: CaptureBackend::Gdi,
+            captured_at: Instant::now(),
+        };
+        let out = crop_frame(&frame, PhysicalRect::new(0, 11, 2, 1)).unwrap();
+        assert_eq!((out.width, out.height), (2, 1));
+        assert_eq!(&*out.rgba, &[1, 1, 0, 255, 2, 1, 0, 255]);
+    }
+
+    #[test]
+    fn crop_rejects_region_outside_frame() {
+        let frame = CapturedFrame {
+            width: 2,
+            height: 2,
+            origin_x: 0,
+            origin_y: 0,
+            rgba: Arc::from(vec![0u8; 16].into_boxed_slice()),
+            monitors: Vec::new(),
+            backend: CaptureBackend::Gdi,
+            captured_at: Instant::now(),
+        };
+        assert!(crop_frame(&frame, PhysicalRect::new(1, 1, 4, 4)).is_err());
     }
 
     #[test]

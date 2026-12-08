@@ -42,6 +42,28 @@ pub fn display_size(image: &RawImage, scale: f32, rotation: Rotation) -> (u32, u
     }
 }
 
+/// 计算贴图窗口的屏幕矩形（含阴影外边距）。
+///
+/// `placement.x/y` 是**图片内容**左上角；窗口在四周外扩 [`SHADOW_MARGIN`]，
+/// 因此图片原点 = 窗口原点 + 外边距。这里只把图片本身夹回虚拟桌面，
+/// 窗口允许溢出桌面：若连窗口一起夹，贴边选区会被内推 6 px，
+/// 与覆盖层里看到的选区位置不一致。
+pub fn window_rect(
+    desktop: PhysicalRect,
+    image_w: u32,
+    image_h: u32,
+    placement: &PinPlacement,
+) -> PhysicalRect {
+    let margin = SHADOW_MARGIN;
+    let width = image_w + (margin * 2) as u32;
+    let height = image_h + (margin * 2) as u32;
+    let max_x = (desktop.right() - image_w as i32).max(desktop.x);
+    let max_y = (desktop.bottom() - image_h as i32).max(desktop.y);
+    let image_x = placement.x.clamp(desktop.x, max_x);
+    let image_y = placement.y.clamp(desktop.y, max_y);
+    PhysicalRect::new(image_x - margin, image_y - margin, width, height)
+}
+
 /// 贴图工具条的复制/保存动作回调。
 pub type ImageSink = Arc<dyn Fn(&RawImage) + Send + Sync>;
 
@@ -73,7 +95,7 @@ pub trait PinWindowHost: Send + Sync {
 
 #[derive(Clone, Default)]
 pub struct PinOptions {
-    pub font: Option<Arc<[u8]>>,
+    pub font: Option<&'static [u8]>,
     /// 0 或 >1 时按 1.0 处理。
     pub opacity: f32,
     pub shadow: bool,
@@ -334,12 +356,9 @@ impl PinApp {
             });
             let scale = placement.scale.clamp(0.1, 8.0);
             let (image_w, image_h) = display_size(&item.image, scale, placement.rotation);
-            let width = image_w + (SHADOW_MARGIN * 2) as u32;
-            let height = image_h + (SHADOW_MARGIN * 2) as u32;
-            let x = (placement.x - SHADOW_MARGIN)
-                .clamp(desktop.x, (desktop.right() - width as i32).max(desktop.x));
-            let y = (placement.y - SHADOW_MARGIN)
-                .clamp(desktop.y, (desktop.bottom() - height as i32).max(desktop.y));
+            let geometry = PinPlacement { scale, ..placement };
+            let rect = window_rect(desktop, image_w, image_h, &geometry);
+            let (x, y, width, height) = (rect.x, rect.y, rect.width, rect.height);
             let attributes = Window::default_attributes()
                 .with_title("Pinframe")
                 .with_decorations(false)
@@ -716,7 +735,7 @@ struct Pin {
     host: Option<Arc<dyn PinWindowHost>>,
     copy: Option<ImageSink>,
     save: Option<ImageSink>,
-    font: Option<Arc<[u8]>>,
+    font: Option<&'static [u8]>,
 }
 
 impl Pin {
@@ -759,11 +778,11 @@ impl Pin {
         surface.configure(&device, &config);
 
         let egui = egui::Context::default();
-        if let Some(font) = options.font.as_ref() {
+        if let Some(font) = options.font {
             let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "system-cjk".to_owned(),
-                Arc::new(egui::FontData::from_owned(font.to_vec())),
+                Arc::new(egui::FontData::from_static(font)),
             );
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts
@@ -847,7 +866,7 @@ impl Pin {
             host: options.host.clone(),
             copy: options.copy.clone(),
             save: options.save.clone(),
-            font: options.font.clone(),
+            font: options.font,
         })
     }
 
@@ -999,11 +1018,11 @@ impl Pin {
         surface.configure(&gpu.device, &config);
 
         self.egui = egui::Context::default();
-        if let Some(font) = self.font.as_ref() {
+        if let Some(font) = self.font {
             let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "system-cjk".to_owned(),
-                Arc::new(egui::FontData::from_owned(font.to_vec())),
+                Arc::new(egui::FontData::from_static(font)),
             );
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts
@@ -1390,6 +1409,36 @@ mod tests {
         }
         assert_eq!(Rotation::from_degrees(450), Rotation::Deg90);
         assert_eq!(Rotation::from_degrees(123), Rotation::Deg0);
+    }
+
+    #[test]
+    fn window_rect_keeps_image_origin_exactly() {
+        let desktop = PhysicalRect::new(0, 0, 1920, 1080);
+        let placement = PinPlacement::new(100, 200);
+        let rect = window_rect(desktop, 400, 300, &placement);
+        assert_eq!(rect, PhysicalRect::new(94, 194, 412, 312));
+        assert_eq!(
+            (rect.x + SHADOW_MARGIN, rect.y + SHADOW_MARGIN),
+            (100, 200),
+            "窗口原点必须由图片原点回推，不能引入任何额外偏移"
+        );
+    }
+
+    #[test]
+    fn window_rect_does_not_push_selection_inward_at_screen_edges() {
+        let desktop = PhysicalRect::new(0, 0, 1920, 1080);
+        // 贴边选区：窗口（含透明阴影边距）可以溢出桌面，但图片必须仍然从 0,0 开始。
+        let rect = window_rect(desktop, 400, 300, &PinPlacement::new(0, 0));
+        assert_eq!(rect.x, -SHADOW_MARGIN);
+        assert_eq!(rect.y, -SHADOW_MARGIN);
+        assert_eq!((rect.x + SHADOW_MARGIN, rect.y + SHADOW_MARGIN), (0, 0));
+    }
+
+    #[test]
+    fn window_rect_clamps_restored_offscreen_placement_at_image_level() {
+        let desktop = PhysicalRect::new(0, 0, 1920, 1080);
+        let rect = window_rect(desktop, 400, 300, &PinPlacement::new(5000, -100));
+        assert_eq!((rect.x + SHADOW_MARGIN, rect.y + SHADOW_MARGIN), (1520, 0));
     }
 
     #[test]

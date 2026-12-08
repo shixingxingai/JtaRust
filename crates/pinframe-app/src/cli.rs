@@ -375,7 +375,7 @@ fn capture_overlay() -> Result<i32> {
     // 同一份字体同时给 egui 预览与 tiny-skia/ab_glyph 导出，避免「编辑时与导出后不一致」。
     let font = pinframe_win::system_cjk_font();
     let options = pinframe_ui::overlay::OverlayOptions {
-        font: font.clone(),
+        font,
         color: parse_color(&config.annotate.default_color),
         width: u32::from(config.annotate.default_width).clamp(1, 20),
         magnifier_zoom: config.capture.magnifier_zoom,
@@ -434,7 +434,7 @@ fn capture_overlay() -> Result<i32> {
         height,
         pinframe_core::geom::PhysicalPoint::new(rect.x, rect.y),
         &result.doc,
-        font.as_deref(),
+        font,
     )
     .map_err(anyhow::Error::msg)
     .context("标注光栅化失败")?;

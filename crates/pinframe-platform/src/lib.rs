@@ -176,6 +176,9 @@ impl RawImage {
 /// 异步捕获的回传通道。失败也走通道，调用方只需处理一种消息。
 pub type CaptureSender = Sender<Result<CapturedFrame>>;
 
+/// 区域抓取的回传通道（长截图预研用，见 `pinframe_core::long_capture`）。
+pub type ImageSender = Sender<Result<RawImage>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u64);
 
@@ -272,6 +275,15 @@ pub trait ScreenCapture: Send + Sync {
     fn request_virtual_desktop(&self, tx: CaptureSender) -> Result<()>;
 
     fn request_window(&self, id: WindowId, tx: CaptureSender) -> Result<()>;
+
+    /// 长截图预研接口：按屏幕物理矩形抓取一帧（固定视口反复调用即可滚动采集）。
+    ///
+    /// 默认未实现，非 Windows 平台可以后续补；Windows 后端先用虚拟桌面抓取后裁剪，
+    /// 将来换成 WGC 窗口/区域直采时，上层调用代码不需要改。
+    fn request_region(&self, region: PhysicalRect, tx: ImageSender) -> Result<()> {
+        let _ = (region, tx);
+        Err(PlatformError::NotImplemented("区域抓取"))
+    }
 }
 
 /// 窗口级命中结果（CAP-05）。`rect` 是 DWM 扩展边框，不是 `GetWindowRect`。

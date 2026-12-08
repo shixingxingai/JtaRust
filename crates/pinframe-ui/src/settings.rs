@@ -45,7 +45,8 @@ pub struct SettingsView {
 pub struct SettingsOptions {
     pub view: SettingsView,
     pub on_save: Arc<dyn Fn(SettingsView) + Send + Sync>,
-    pub font: Option<Arc<[u8]>>,
+    /// 进程级只读字体切片，`FontData::from_static` 零拷贝借用。
+    pub font: Option<&'static [u8]>,
 }
 
 pub(crate) struct SettingsApp {
@@ -65,6 +66,8 @@ pub(crate) struct SettingsApp {
     /// 光靠 open() 里的一次 request_redraw 在 release 下会留下全白窗口。
     painted: bool,
     initial_redraws: u8,
+    /// surface 清屏色与主题背景一致，避免首帧（egui 上屏前）白闪。
+    clear_color: wgpu::Color,
 }
 
 impl SettingsApp {
@@ -84,6 +87,12 @@ impl SettingsApp {
             rebuild_pending: false,
             painted: false,
             initial_redraws: 5,
+            clear_color: wgpu::Color {
+                r: 0.96,
+                g: 0.97,
+                b: 0.98,
+                a: 1.0,
+            },
         }
     }
 
@@ -104,7 +113,8 @@ impl SettingsApp {
         }
         let attributes = Window::default_attributes()
             .with_title(tr(I18nKey::SettingsTitle))
-            .with_inner_size(winit::dpi::LogicalSize::new(580.0_f32, 360.0_f32));
+            .with_inner_size(winit::dpi::LogicalSize::new(640.0_f32, 540.0_f32))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(560.0_f32, 420.0_f32));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -183,26 +193,104 @@ impl SettingsApp {
         false
     }
 
-    fn apply_theme(&self, window: &Window) {
-        let dark = match self.options.view.theme.as_str() {
-            "dark" => true,
-            "light" => false,
-            _ => window.theme() == Some(winit::window::Theme::Dark),
+    fn apply_theme(&mut self) {
+        let preference = match self.options.view.theme.as_str() {
+            "dark" => egui::ThemePreference::Dark,
+            "light" => egui::ThemePreference::Light,
+            _ => egui::ThemePreference::System,
         };
-        self.egui.set_visuals(if dark {
+        // 必须先切换 Theme 偏好，再按当前生效主题定制 Visuals：
+        // 只改 Visuals 而不切 Theme 时，egui 仍按系统主题取样式，暗色配置会失效。
+        self.egui.set_theme(preference);
+        let dark = self.egui.theme() == egui::Theme::Dark;
+        let mut visuals = if dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
-        });
+        };
+        // 与产品强调色一致（覆盖层选区/主按钮），只用于选中态与主操作。
+        let accent = Color32::from_rgb(0xE5, 0x3E, 0x35);
+        let panel = if dark {
+            Color32::from_rgb(24, 26, 30)
+        } else {
+            Color32::from_rgb(246, 247, 249)
+        };
+        let card = if dark {
+            Color32::from_rgb(32, 35, 40)
+        } else {
+            Color32::WHITE
+        };
+        let muted = if dark {
+            Color32::from_rgb(150, 155, 165)
+        } else {
+            Color32::from_rgb(104, 110, 120)
+        };
+        visuals.panel_fill = panel;
+        visuals.window_fill = panel;
+        visuals.faint_bg_color = card;
+        visuals.extreme_bg_color = if dark {
+            Color32::from_rgb(18, 20, 23)
+        } else {
+            Color32::from_rgb(237, 239, 242)
+        };
+        visuals.selection.bg_fill = accent;
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, muted);
+        for widget in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.corner_radius = egui::CornerRadius::same(6);
+        }
+        visuals.widgets.inactive.bg_fill = if dark {
+            Color32::from_rgb(40, 43, 49)
+        } else {
+            Color32::from_rgb(237, 239, 242)
+        };
+        visuals.widgets.hovered.bg_fill = if dark {
+            Color32::from_rgb(52, 56, 64)
+        } else {
+            Color32::from_rgb(228, 231, 236)
+        };
+        self.egui.set_visuals(visuals);
+
+        let mut style = (*self.egui.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.interact_size.y = 26.0;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
+        self.egui.set_style(style);
+
+        self.clear_color = if dark {
+            wgpu::Color {
+                r: 0.012,
+                g: 0.014,
+                b: 0.018,
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color {
+                r: 0.92,
+                g: 0.94,
+                b: 0.96,
+                a: 1.0,
+            }
+        };
     }
 
     fn init(&mut self, window: &Arc<Window>) -> Result<()> {
-        self.apply_theme(window);
-        if let Some(font) = self.options.font.as_ref() {
+        // 让非客户区（标题栏）跟随设置里的主题，避免暗色内容配白色标题栏。
+        window.set_theme(window_theme(&self.options.view.theme));
+        self.apply_theme();
+        if let Some(font) = self.options.font {
             let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "system-cjk".into(),
-                Arc::new(egui::FontData::from_owned(font.to_vec())),
+                Arc::new(egui::FontData::from_static(font)),
             );
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts
@@ -279,12 +367,12 @@ impl SettingsApp {
         };
         surface.configure(&gpu.device, &config);
         self.egui = egui::Context::default();
-        self.apply_theme(&window);
-        if let Some(font) = self.options.font.as_ref() {
+        self.apply_theme();
+        if let Some(font) = self.options.font {
             let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "system-cjk".into(),
-                Arc::new(egui::FontData::from_owned(font.to_vec())),
+                Arc::new(egui::FontData::from_static(font)),
             );
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts
@@ -345,178 +433,296 @@ impl SettingsApp {
         let mut cancel = false;
         let mut invalid_hotkey = None;
         let output = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.heading(tr(I18nKey::SettingsTitle));
-                ui.separator();
-                // 常规项放在最外层并默认展开：开机自启不该藏在折叠面板里。
-                ui.group(|ui| {
-                    let view = &mut self.options.view;
-                    ui.strong(tr(I18nKey::SettingsGeneral));
-                    ui.checkbox(&mut view.start_with_windows, tr(I18nKey::SettingsAutostart));
-                    ui.checkbox(
-                        &mut view.single_instance,
-                        tr(I18nKey::SettingsSingleInstance),
-                    );
+            // 底部操作栏固定，配置项再多也不会把「保存/取消」滚出视野。
+            egui::TopBottomPanel::bottom("pinframe-settings-actions")
+                .frame(
+                    egui::Frame::side_top_panel(ctx.style().as_ref())
+                        .inner_margin(egui::Margin::symmetric(16, 10)),
+                )
+                .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(tr(I18nKey::SettingsTheme));
-                        egui::ComboBox::from_id_salt("pinframe-theme")
-                            .selected_text(view.theme.clone())
-                            .show_ui(ui, |ui| {
-                                for option in ["system", "light", "dark"] {
-                                    ui.selectable_value(
-                                        &mut view.theme,
-                                        option.to_string(),
-                                        option,
-                                    );
-                                }
-                            });
-                    });
-                    ui.label(tr(I18nKey::SettingsAutostartHint)).on_hover_text(
-                        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Pinframe",
-                    );
-                });
-                ui.collapsing(tr(I18nKey::SettingsHotkeys), |ui| {
-                    let view = &mut self.options.view;
-                    hotkey_row(
-                        ui,
-                        tr(I18nKey::SettingsHotkeyCapture),
-                        &mut view.capture_hotkey,
-                    );
-                    hotkey_row(
-                        ui,
-                        tr(I18nKey::SettingsHotkeyRepeat),
-                        &mut view.repeat_hotkey,
-                    );
-                    hotkey_row(ui, tr(I18nKey::SettingsHotkeyPin), &mut view.pin_hotkey);
-                    hotkey_row(
-                        ui,
-                        tr(I18nKey::SettingsHotkeyTogglePins),
-                        &mut view.toggle_pins_hotkey,
-                    );
-                    hotkey_row(
-                        ui,
-                        tr(I18nKey::SettingsHotkeyFullscreen),
-                        &mut view.fullscreen_hotkey,
-                    );
-                    hotkey_row(
-                        ui,
-                        tr(I18nKey::SettingsHotkeySettings),
-                        &mut view.settings_hotkey,
-                    );
-                    ui.label(tr(I18nKey::SettingsHotkeyConflictHint));
-                });
-                ui.collapsing(tr(I18nKey::SettingsCapture), |ui| {
-                    let view = &mut self.options.view;
-                    ui.horizontal(|ui| {
-                        ui.label(tr(I18nKey::SettingsBackend));
-                        egui::ComboBox::from_id_salt("pinframe-backend")
-                            .selected_text(view.capture_backend.to_uppercase())
-                            .show_ui(ui, |ui| {
-                                for option in ["auto", "wgc", "gdi"] {
-                                    ui.selectable_value(
-                                        &mut view.capture_backend,
-                                        option.to_string(),
-                                        option.to_uppercase(),
-                                    );
-                                }
-                            });
-                    });
-                    ui.checkbox(&mut view.include_cursor, tr(I18nKey::SettingsIncludeCursor));
-                });
-                ui.collapsing(tr(I18nKey::SettingsOutputAnnotate), |ui| {
-                    let view = &mut self.options.view;
-                    ui.horizontal(|ui| {
-                        ui.label(tr(I18nKey::SettingsSaveDir));
-                        ui.add(egui::TextEdit::singleline(&mut view.save_dir).desired_width(260.0));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(tr(I18nKey::SettingsFormat));
-                        egui::ComboBox::from_id_salt("pinframe-format")
-                            .selected_text(view.format.to_uppercase())
-                            .show_ui(ui, |ui| {
-                                for option in ["png", "jpg"] {
-                                    ui.selectable_value(
-                                        &mut view.format,
-                                        option.to_string(),
-                                        option.to_uppercase(),
-                                    );
-                                }
-                            });
-                        ui.label("JPG");
-                        ui.add(egui::Slider::new(&mut view.jpg_quality, 1..=100));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(tr(I18nKey::SettingsFilenameTemplate));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut view.filename_template)
-                                .desired_width(260.0),
-                        );
-                    });
-                    ui.checkbox(
-                        &mut view.copy_path_after_save,
-                        tr(I18nKey::SettingsCopyPathAfterSave),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label(tr(I18nKey::SettingsDefaultColor));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut view.default_color)
-                                .desired_width(100.0),
-                        );
-                        ui.label(tr(I18nKey::SettingsLineWidth));
-                        ui.add(egui::Slider::new(&mut view.default_width, 1..=20));
-                    });
-                });
-                ui.collapsing(tr(I18nKey::SettingsPinsSystem), |ui| {
-                    let view = &mut self.options.view;
-                    ui.add(
-                        egui::Slider::new(&mut view.default_opacity, 0.1..=1.0)
-                            .text(tr(I18nKey::SettingsDefaultOpacity)),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut view.max_megapixels, 1..=128)
-                            .text(tr(I18nKey::SettingsPixelBudget)),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut view.scale_step, 0.01..=0.5)
-                            .text(tr(I18nKey::SettingsWheelStep)),
-                    );
-                    ui.checkbox(
-                        &mut view.history_enabled,
-                        tr(I18nKey::SettingsHistoryEnabled),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut view.history_max_items, 1..=200)
-                            .text(tr(I18nKey::SettingsHistoryItems)),
-                    );
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(tr(I18nKey::SettingsSave)).clicked() {
-                        for value in [
-                            &self.options.view.capture_hotkey,
-                            &self.options.view.repeat_hotkey,
-                            &self.options.view.pin_hotkey,
-                            &self.options.view.toggle_pins_hotkey,
-                            &self.options.view.fullscreen_hotkey,
-                            &self.options.view.settings_hotkey,
-                        ] {
-                            if pinframe_platform::KeyCombo::parse(value).is_none() {
-                                invalid_hotkey = Some(value.clone());
-                            }
+                        if let Some(value) = invalid_hotkey.clone() {
+                            ui.colored_label(
+                                Color32::from_rgb(0xE5, 0x3E, 0x35),
+                                format!("{}：{}", tr(I18nKey::SettingsInvalidHotkey), value),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Pinframe v{}",
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                                .weak()
+                                .size(11.0),
+                            );
                         }
-                        save = invalid_hotkey.is_none();
-                    }
-                    if ui.button(tr(I18nKey::SettingsCancel)).clicked() {
-                        cancel = true;
-                    }
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let save_button = egui::Button::new(
+                                    egui::RichText::new(tr(I18nKey::SettingsSave))
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(0xE5, 0x3E, 0x35))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(88.0, 30.0));
+                                if ui.add(save_button).clicked() {
+                                    invalid_hotkey = validate_hotkeys(&self.options.view);
+                                    save = invalid_hotkey.is_none();
+                                }
+                                let cancel_button = egui::Button::new(tr(
+                                    I18nKey::SettingsCancel,
+                                ))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(88.0, 30.0));
+                                if ui.add(cancel_button).clicked() {
+                                    cancel = true;
+                                }
+                            },
+                        );
+                    });
                 });
-                if let Some(value) = invalid_hotkey.clone() {
-                    ui.colored_label(
-                        Color32::RED,
-                        format!("{}：{}", tr(I18nKey::SettingsInvalidHotkey), value),
-                    );
-                }
-            });
+
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::central_panel(ctx.style().as_ref())
+                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.heading(tr(I18nKey::SettingsTitle));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "v{}",
+                                                env!("CARGO_PKG_VERSION")
+                                            ))
+                                            .weak()
+                                            .size(12.0),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(8.0);
+
+                            // 常规项始终展开：开机自启不该藏在折叠面板里。
+                            card(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(I18nKey::SettingsGeneral))
+                                        .strong()
+                                        .size(14.0),
+                                );
+                                ui.add_space(2.0);
+                                let view = &mut self.options.view;
+                                ui.checkbox(
+                                    &mut view.start_with_windows,
+                                    tr(I18nKey::SettingsAutostart),
+                                );
+                                ui.checkbox(
+                                    &mut view.single_instance,
+                                    tr(I18nKey::SettingsSingleInstance),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(I18nKey::SettingsTheme));
+                                    egui::ComboBox::from_id_salt("pinframe-theme")
+                                        .selected_text(view.theme.clone())
+                                        .show_ui(ui, |ui| {
+                                            for option in ["system", "light", "dark"] {
+                                                ui.selectable_value(
+                                                    &mut view.theme,
+                                                    option.to_string(),
+                                                    option,
+                                                );
+                                            }
+                                        });
+                                });
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(tr(I18nKey::SettingsAutostartHint))
+                                        .weak()
+                                        .size(11.0),
+                                )
+                                .on_hover_text(
+                                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Pinframe",
+                                );
+                            });
+
+                            collapsible_card(ui, tr(I18nKey::SettingsHotkeys), false, |ui| {
+                                let view = &mut self.options.view;
+                                egui::Grid::new("pinframe-hotkeys")
+                                    .num_columns(2)
+                                    .spacing(egui::vec2(14.0, 8.0))
+                                    .show(ui, |ui| {
+                                        hotkey_row(
+                                            ui,
+                                            tr(I18nKey::SettingsHotkeyCapture),
+                                            &mut view.capture_hotkey,
+                                        );
+                                        hotkey_row(
+                                            ui,
+                                            tr(I18nKey::SettingsHotkeyRepeat),
+                                            &mut view.repeat_hotkey,
+                                        );
+                                        hotkey_row(
+                                            ui,
+                                            tr(I18nKey::SettingsHotkeyPin),
+                                            &mut view.pin_hotkey,
+                                        );
+                                        hotkey_row(
+                                            ui,
+                                            tr(I18nKey::SettingsHotkeyTogglePins),
+                                            &mut view.toggle_pins_hotkey,
+                                        );
+                                        hotkey_row(
+                                            ui,
+                                            tr(I18nKey::SettingsHotkeyFullscreen),
+                                            &mut view.fullscreen_hotkey,
+                                        );
+                                        hotkey_row(
+                                            ui,
+                                            tr(I18nKey::SettingsHotkeySettings),
+                                            &mut view.settings_hotkey,
+                                        );
+                                    });
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(tr(I18nKey::SettingsHotkeyConflictHint))
+                                        .weak()
+                                        .size(11.0),
+                                );
+                            });
+
+                            collapsible_card(ui, tr(I18nKey::SettingsCapture), false, |ui| {
+                                let view = &mut self.options.view;
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(I18nKey::SettingsBackend));
+                                    egui::ComboBox::from_id_salt("pinframe-backend")
+                                        .selected_text(view.capture_backend.to_uppercase())
+                                        .show_ui(ui, |ui| {
+                                            for option in ["auto", "wgc", "gdi"] {
+                                                ui.selectable_value(
+                                                    &mut view.capture_backend,
+                                                    option.to_string(),
+                                                    option.to_uppercase(),
+                                                );
+                                            }
+                                        });
+                                });
+                                ui.checkbox(
+                                    &mut view.include_cursor,
+                                    tr(I18nKey::SettingsIncludeCursor),
+                                );
+                            });
+
+                            collapsible_card(ui, tr(I18nKey::SettingsOutputAnnotate), false, |ui| {
+                                let view = &mut self.options.view;
+                                egui::Grid::new("pinframe-output")
+                                    .num_columns(2)
+                                    .spacing(egui::vec2(14.0, 8.0))
+                                    .show(ui, |ui| {
+                                        ui.label(tr(I18nKey::SettingsSaveDir));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut view.save_dir)
+                                                .desired_width(340.0),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label(tr(I18nKey::SettingsFormat));
+                                        ui.horizontal(|ui| {
+                                            egui::ComboBox::from_id_salt("pinframe-format")
+                                                .selected_text(view.format.to_uppercase())
+                                                .show_ui(ui, |ui| {
+                                                    for option in ["png", "jpg"] {
+                                                        ui.selectable_value(
+                                                            &mut view.format,
+                                                            option.to_string(),
+                                                            option.to_uppercase(),
+                                                        );
+                                                    }
+                                                });
+                                            ui.label("JPG");
+                                            ui.add(
+                                                egui::Slider::new(&mut view.jpg_quality, 1..=100)
+                                                    .show_value(true),
+                                            );
+                                        });
+                                        ui.end_row();
+
+                                        ui.label(tr(I18nKey::SettingsFilenameTemplate));
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut view.filename_template,
+                                            )
+                                            .desired_width(340.0),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label(tr(I18nKey::SettingsDefaultColor));
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut view.default_color,
+                                                )
+                                                .desired_width(100.0),
+                                            );
+                                            ui.label(tr(I18nKey::SettingsLineWidth));
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut view.default_width,
+                                                    1..=20,
+                                                )
+                                                .show_value(true),
+                                            );
+                                        });
+                                        ui.end_row();
+                                    });
+                                ui.checkbox(
+                                    &mut view.copy_path_after_save,
+                                    tr(I18nKey::SettingsCopyPathAfterSave),
+                                );
+                            });
+
+                            collapsible_card(
+                                ui,
+                                tr(I18nKey::SettingsPinsSystem),
+                                false,
+                                |ui| {
+                                    let view = &mut self.options.view;
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut view.default_opacity,
+                                            0.1..=1.0,
+                                        )
+                                        .text(tr(I18nKey::SettingsDefaultOpacity)),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut view.max_megapixels, 1..=128)
+                                            .text(tr(I18nKey::SettingsPixelBudget)),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut view.scale_step, 0.01..=0.5)
+                                            .text(tr(I18nKey::SettingsWheelStep)),
+                                    );
+                                    ui.checkbox(
+                                        &mut view.history_enabled,
+                                        tr(I18nKey::SettingsHistoryEnabled),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut view.history_max_items, 1..=200)
+                                            .text(tr(I18nKey::SettingsHistoryItems)),
+                                    );
+                                },
+                            );
+
+                            ui.add_space(8.0);
+                        });
+                });
         });
 
         if let Some(state) = self.egui_state.as_mut() {
@@ -582,7 +788,7 @@ impl SettingsApp {
                         view: &view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                            load: wgpu::LoadOp::Clear(self.clear_color),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -607,8 +813,61 @@ impl SettingsApp {
 }
 
 fn hotkey_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(egui::TextEdit::singleline(value).desired_width(160.0));
+    ui.label(label);
+    ui.add(egui::TextEdit::singleline(value).desired_width(180.0));
+    ui.end_row();
+}
+
+/// 配置里的主题值 → winit 窗口主题（`None` = 跟随系统）。
+fn window_theme(value: &str) -> Option<winit::window::Theme> {
+    match value {
+        "dark" => Some(winit::window::Theme::Dark),
+        "light" => Some(winit::window::Theme::Light),
+        _ => None,
+    }
+}
+
+/// 圆角卡片：统一设置页的分组视觉（背景、内边距、圆角）。
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style())
+        .fill(ui.visuals().faint_bg_color)
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    ui.add_space(8.0);
+}
+
+/// 可折叠卡片：标题沿用原来的分组名称，默认收起，保持信息密度。
+fn collapsible_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    default_open: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    card(ui, |ui| {
+        egui::CollapsingHeader::new(egui::RichText::new(title).strong().size(14.0))
+            .default_open(default_open)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                add(ui);
+            });
     });
+}
+
+/// 与保存按钮共用：返回第一个无法解析的热键，保持原有校验规则。
+fn validate_hotkeys(view: &SettingsView) -> Option<String> {
+    [
+        &view.capture_hotkey,
+        &view.repeat_hotkey,
+        &view.pin_hotkey,
+        &view.toggle_pins_hotkey,
+        &view.fullscreen_hotkey,
+        &view.settings_hotkey,
+    ]
+    .into_iter()
+    .find(|value| pinframe_platform::KeyCombo::parse(value).is_none())
+    .cloned()
 }

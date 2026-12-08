@@ -481,10 +481,9 @@ pub fn run() -> Result<()> {
     );
     let _ = CONFIG.set(RwLock::new(loaded.clone()));
 
-    let backend = backend_from_config(&loaded);
-    backend.prewarm_async();
-    let _ = BACKEND.set(Mutex::new(backend));
-    pinframe_ui::overlay::prewarm_gpu();
+    // 冷启动不预热 WGC / GPU：两者都会常驻占用显存与私有内存。
+    // 首次截图在 `capture_flow` 里按需预热（GPU 预热与抓屏并行），内存随用随取。
+    let _ = BACKEND.set(Mutex::new(backend_from_config(&loaded)));
 
     if loaded.general.single_instance {
         let single = WinSingleInstance::new(Arc::new(|args: Vec<String>| {
@@ -753,7 +752,7 @@ fn capture_flow(repeat: bool) -> Result<()> {
     let frame = capture_once(&backend)?;
     let font = pinframe_win::system_cjk_font();
     let mut options = pinframe_ui::overlay::OverlayOptions {
-        font: font.clone(),
+        font,
         color: parse_color(&config.annotate.default_color),
         width: u32::from(config.annotate.default_width).clamp(1, 20),
         magnifier_zoom: config.capture.magnifier_zoom,
@@ -814,7 +813,9 @@ fn capture_flow(repeat: bool) -> Result<()> {
     // （应用级状态不跟踪拖拽细节，但 Commit 只允许从 Annotating 发起。）
     transition(AppEvent::PointerUp { valid: true });
     transition(AppEvent::Commit(target));
-    let image = finish_image(&frame, result, font.as_deref())?;
+    // 先记下选区原点：finish_image 会消费 result，而贴图要以选区位置（不是光标）定位。
+    let pin_origin = PhysicalPoint::new(result.rect.x, result.rect.y);
+    let image = finish_image(&frame, result, font)?;
     // 冻结帧已经裁剪成成品图，尽早释放整屏 RGBA，避免和剪贴板 DIB 同时占内存。
     drop(frame);
     match target {
@@ -845,7 +846,7 @@ fn capture_flow(repeat: bool) -> Result<()> {
             }
             info!(path = %path.display(), "已保存截图");
         }
-        CommitTarget::Pin => create_pin(image),
+        CommitTarget::Pin => create_pin(image, Some(pin_origin)),
     }
     transition(AppEvent::CommitDone);
     pinframe_win::trim_working_set();
@@ -916,7 +917,7 @@ fn spawn_pin_from_clipboard() {
         .spawn(move || {
             let backend = backend();
             match backend.read_image() {
-                Ok(Some(image)) => create_pin(image),
+                Ok(Some(image)) => create_pin(image, None),
                 Ok(None) => {
                     warn!("剪贴板里没有图片，无法贴图");
                     notify(
@@ -949,7 +950,7 @@ fn spawn_pin_file(path: &str) {
                     rgba.height(),
                     rgba.into_raw(),
                 ) {
-                    Some(image) => create_pin(image),
+                    Some(image) => create_pin(image, None),
                     None => {
                         notify(
                             tr(Key::NotifyPinFailedTitle),
@@ -970,7 +971,12 @@ fn spawn_pin_file(path: &str) {
         });
 }
 
-fn create_pin(image: pinframe_platform::RawImage) {
+/// 创建贴图。
+///
+/// `anchor` 是**图片内容**左上角的屏幕物理坐标：
+/// - 覆盖层点「贴图」时传选区原点，保证成品与预览像素级对齐（不受光标位置影响）；
+/// - 剪贴板 / 文件贴图传 `None`，沿用「出现在光标处 + 恢复上次位置」的行为。
+fn create_pin(image: pinframe_platform::RawImage, anchor: Option<PhysicalPoint>) {
     let config = config();
     let windows = pin_windows()
         .lock()
@@ -990,14 +996,22 @@ fn create_pin(image: pinframe_platform::RawImage) {
         return;
     }
     let cursor = pinframe_win::cursor_position();
-    let monitor_id = cursor
+    let origin = anchor
+        .or_else(|| cursor.map(|point| pinframe_core::geom::PhysicalPoint::new(point.x, point.y)));
+    let monitor_id = origin
         .and_then(|point| backend().monitor_at(point).ok().flatten())
         .map(|monitor| monitor.id);
     let fingerprint = image_fingerprint(&image);
-    let placement = stored_placement(fingerprint);
+    // 覆盖层贴图是「所见即所得」：位置、缩放、旋转都以选区为准，
+    // 不恢复同内容图片的历史 placement，否则最终贴图会偏离刚才的预览。
+    let placement = if anchor.is_some() {
+        None
+    } else {
+        stored_placement(fingerprint)
+    };
     let item = pinframe_ui::pin::PinImage {
         image: image.clone(),
-        position: cursor.map(|point| pinframe_core::geom::PhysicalPoint::new(point.x, point.y)),
+        position: origin,
         placement,
         monitor_id,
         persist_key: Some(fingerprint),

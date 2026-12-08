@@ -53,8 +53,8 @@ pub trait OverlayWindowHost: Send + Sync {
 #[derive(Clone)]
 pub struct OverlayOptions {
     /// TrueType 字体字节（`pinframe-app` 从系统字体读取）。
-    /// 用 `Arc` 是为了多帧共享一份 10 MB 的字体，不重复拷贝。
-    pub font: Option<Arc<[u8]>>,
+    /// 进程级只读切片：各 egui `Context` 用 `FontData::from_static` 借用，不重复拷贝。
+    pub font: Option<&'static [u8]>,
     /// 标注默认样式（§9.6 `[annotate]`）。
     pub color: [u8; 3],
     pub width: u32,
@@ -289,9 +289,35 @@ pub(crate) fn recreate_gpu() -> Option<GpuContext> {
     guard.clone()
 }
 
-/// 后台预热 GPU（适配器 + 设备 ≈ 270 ms）。GUI 启动时调用；失败不影响功能，
-/// 只是第一次截图会现场付这笔钱。
+/// 共享 GPU 是否已初始化。空闲回收据此决定是否需要唤醒。
+pub(crate) fn has_gpu() -> bool {
+    gpu_slot()
+        .lock()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false)
+}
+
+/// 释放进程级 GPU 上下文（空闲回收用）。
+///
+/// 调用前必须保证没有覆盖层/贴图/设置仍在渲染；它们各自持有 `Device`/`Queue`
+/// 的克隆，即便静态槽位先释放也不会 UAF，但会失去共享，故只在全空闲时调用。
+pub(crate) fn release_gpu() {
+    let released = gpu_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .is_some();
+    if released {
+        tracing::info!("共享 GPU 上下文已释放");
+    }
+}
+
+/// 后台预热 GPU（适配器 + 设备 ≈ 270 ms）。首次截图前调用；失败不影响功能，
+/// 只是这一次截图会现场付这笔钱。
 pub fn prewarm_gpu() {
+    if has_gpu() {
+        return;
+    }
     let spawned = std::thread::Builder::new()
         .name("pinframe-gpu-warm".into())
         .spawn(|| {
@@ -353,6 +379,8 @@ impl Overlay {
             surface_lost: 0,
             rebuild_pending: false,
             active: false,
+            // 首帧 present 之前保持窗口隐藏，避免合成器展示未初始化的 surface。
+            pending_show: false,
             cursor: (0, 0),
             selection: preselect,
             hover_window: None,
@@ -377,6 +405,7 @@ impl Overlay {
             outcome: None,
             autoselect,
             autosave: std::env::var_os("PINFRAME_OVERLAY_AUTOSAVE").is_some(),
+            autopin: std::env::var_os("PINFRAME_OVERLAY_AUTOPIN").is_some(),
             opened: std::time::Instant::now(),
             first_frame_logged: false,
             hold: std::time::Duration::from_millis(
@@ -430,6 +459,8 @@ pub(crate) struct Overlay {
     rebuild_pending: bool,
     /// 预创建后是否正在使用（窗口可见）。
     active: bool,
+    /// 等待首帧 present 后再 `set_visible(true)`（消除 F1 打开瞬间的白闪/黑闪）。
+    pending_show: bool,
     cursor: (i32, i32),
     selection: Option<PhysicalRect>,
     /// 光标下窗口（FrameSpace），CAP-05 悬停高亮。
@@ -468,6 +499,8 @@ pub(crate) struct Overlay {
     autoselect: Option<PhysicalRect>,
     /// 自动选区后直接走「另存为」（`PINFRAME_OVERLAY_AUTOSAVE`，用于无人值守验证 OUT-02）。
     autosave: bool,
+    /// 自动选区后直接走「贴图」（`PINFRAME_OVERLAY_AUTOPIN`，用于验证贴图与选区像素对齐）。
+    autopin: bool,
     opened: std::time::Instant,
     first_frame_logged: bool,
     /// 自动选区前的停留时间（`PINFRAME_OVERLAY_HOLD_MS`），用于人工确认渲染效果。
@@ -484,26 +517,32 @@ impl Overlay {
         self.open_inner(event_loop, true)
     }
 
-    /// 启动时预创建：窗口 + surface + 管线 + egui，但保持隐藏（§9.1）。
-    pub(crate) fn prewarm(event_loop: &ActiveEventLoop) -> Result<Self> {
-        let frame = FrozenFrame::new(1, 1, 0, 0, Arc::from(vec![0u8; 4].into_boxed_slice()));
-        let mut overlay = Self::new(frame, OverlayOptions::default())?;
-        overlay.open_inner(event_loop, false)?;
-        tracing::info!("覆盖层已预创建（隐藏）");
-        Ok(overlay)
-    }
-
     pub(crate) fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// 首帧先渲染到隐藏窗口，成功 present 后再显示。
+    ///
+    /// 覆盖层是一整块置顶窗口；如果在首帧之前就映射，DWM 会先合成一次
+    /// 尚未初始化的 surface（白屏/黑屏），用户按下 F1 时会看到闪屏。
+    fn present_first_frame_and_show(&mut self, window: &Arc<Window>) {
+        self.pending_show = true;
+        self.render();
+        if self.pending_show {
+            // 首帧取 surface 失败（窗口尺寸尚未生效等）时兜底：先显示，
+            // 再靠常规 RedrawRequested 重试，绝不能把窗口永久留在隐藏状态。
+            self.pending_show = false;
+            window.set_visible(true);
+            window.focus_window();
+            window.request_redraw();
+        }
     }
 
     fn open_inner(&mut self, event_loop: &ActiveEventLoop, visible: bool) -> Result<()> {
         if self.window.is_some() {
             if visible {
-                if let Some(window) = self.window.as_ref() {
-                    window.set_visible(true);
-                    window.focus_window();
-                    window.request_redraw();
+                if let Some(window) = self.window.clone() {
+                    self.present_first_frame_and_show(&window);
                 }
                 self.active = true;
             }
@@ -515,7 +554,8 @@ impl Overlay {
             .with_decorations(false)
             .with_resizable(false)
             .with_transparent(false)
-            .with_visible(visible)
+            // 始终先隐藏创建：等首帧渲染完成再映射，避免未初始化 surface 的白闪。
+            .with_visible(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_position(PhysicalPosition::new(
                 self.frame.origin_x,
@@ -530,11 +570,6 @@ impl Overlay {
         );
         window.set_cursor(CursorIcon::Crosshair);
         window.set_cursor_visible(true);
-        if visible {
-            // 覆盖层需要键盘焦点才能收到 Esc/Enter、工具键和 IME；打开时主动置前，
-            // 关闭后系统会把焦点还给原来的前台窗口。
-            window.focus_window();
-        }
         // IME 只在文字编辑期间开启：否则 Q/W/E… 这些工具快捷键会被输入法吃掉。
         window.set_ime_allowed(false);
         if let Some(host) = self.options.host.as_ref()
@@ -547,7 +582,9 @@ impl Overlay {
         self.window = Some(window.clone());
         self.active = visible;
         if visible {
-            window.request_redraw();
+            // 覆盖层需要键盘焦点才能收到 Esc/Enter、工具键和 IME；首帧上屏后再置前，
+            // 关闭后系统会把焦点还给原来的前台窗口。
+            self.present_first_frame_and_show(&window);
         }
         Ok(())
     }
@@ -564,6 +601,8 @@ impl Overlay {
         self.options = options;
         self.size = (width, height);
         self.autoselect = autoselect;
+        self.autosave = std::env::var_os("PINFRAME_OVERLAY_AUTOSAVE").is_some();
+        self.autopin = std::env::var_os("PINFRAME_OVERLAY_AUTOPIN").is_some();
         self.selection = self
             .options
             .preselect
@@ -607,10 +646,10 @@ impl Overlay {
             ));
             let _ = window.request_inner_size(PhysicalSize::new(width.get(), height.get()));
             self.resize(width.get(), height.get());
-            window.set_visible(true);
-            window.focus_window();
             window.set_ime_allowed(false);
-            window.request_redraw();
+            // 保持在隐藏状态渲染首帧：冻结帧纹理上传 + present 完成后再显示，
+            // 避免窗口先映射成上一帧/空白 surface 造成闪屏。
+            self.present_first_frame_and_show(&window);
         }
         self.active = true;
         Ok(())
@@ -618,6 +657,7 @@ impl Overlay {
 
     /// 一次截图结束后释放冻结帧/纹理，但保留窗口与管线给下一次热键（§8.3）。
     pub(crate) fn deactivate(&mut self) {
+        self.pending_show = false;
         if let Some(window) = self.window.as_ref() {
             window.set_visible(false);
             let _ = window.request_inner_size(PhysicalSize::new(1, 1));
@@ -679,6 +719,8 @@ impl Overlay {
                         };
                         let outcome = if self.autosave {
                             Outcome::Save(result)
+                        } else if self.autopin {
+                            Outcome::Pin(result)
                         } else {
                             Outcome::Selected(result)
                         };
@@ -1402,13 +1444,13 @@ impl Overlay {
     }
 
     fn install_fonts(&mut self) {
-        let Some(font) = self.options.font.as_ref() else {
+        let Some(font) = self.options.font else {
             return;
         };
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert(
             "system-cjk".to_owned(),
-            Arc::new(egui::FontData::from_owned(font.to_vec())),
+            Arc::new(egui::FontData::from_static(font)),
         );
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             fonts
@@ -1635,7 +1677,7 @@ impl Overlay {
         let start = PhysicalPoint::new(draw.start.0, draw.start.1);
         let end_point = PhysicalPoint::new(end.0, end.1);
         let step = self.doc.numbering() + 1;
-        let font = self.options.font.as_deref();
+        let font = self.options.font;
         let mut shape = if matches!(draw.tool, Tool::Pen | Tool::Highlighter) {
             let points = if draw.points.len() == 1 {
                 vec![start, end_point]
@@ -1727,7 +1769,7 @@ impl Overlay {
             text = %editor.value,
             "提交文字图元"
         );
-        let font = self.options.font.as_deref();
+        let font = self.options.font;
         let font_size = self.options.font_size.clamp(8.0, 96.0);
         let size = text_bounds(font, &editor.value, font_size);
         let bounds = PhysicalRect::new(
@@ -1874,6 +1916,16 @@ impl Overlay {
         queue.submit(Some(encoder.finish()));
         frame.present();
 
+        // 首帧已经完整上屏，此时再显示窗口，DWM 不会有未初始化 surface 的一帧。
+        if self.pending_show {
+            self.pending_show = false;
+            if let Some(window) = self.window.as_ref() {
+                window.set_visible(true);
+                window.focus_window();
+                window.request_redraw();
+            }
+        }
+
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             tracing::debug!(
@@ -1990,7 +2042,7 @@ impl Overlay {
                     end,
                     self.style,
                     self.doc.numbering() + 1,
-                    self.options.font.as_deref(),
+                    self.options.font,
                     None,
                 ) {
                     paint_shape(&painter, &shape, ppp);
