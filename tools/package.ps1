@@ -12,7 +12,7 @@
   要构建的目标，默认 x64 + arm64。
 #>
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "1.1.0",
     [switch]$NoSign,
     [string[]]$Targets = @("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
 )

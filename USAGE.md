@@ -53,7 +53,7 @@ cargo run -p pinframe-app
 release 打包（建议使用 PowerShell 7，即 `pwsh`）：
 
 ```powershell
-.\tools\package.ps1 -Version 0.2.0 -NoSign -Targets x86_64-pc-windows-msvc
+.\tools\package.ps1 -Version 1.1.0 -NoSign -Targets x86_64-pc-windows-msvc
 ```
 
 产物在 `dist\`：`pinframe-x64.exe`、`Pinframe-<版本>-portable-x64.zip`、`SHA256SUMS.txt`。
