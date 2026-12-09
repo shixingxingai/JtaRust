@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### 文档
+
+- 按 `assets/screenshots/hero.svg` 重新渲染 `assets/screenshots/hero.png`（1200×630），
+  与 JtaRust 品牌对齐；旧图仍停留在 `Pinframe` 名称。
+
 ## [1.5.0] - 2026-12-09
 
 项目正式更名为 **JtaRust**。
