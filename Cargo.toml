@@ -55,7 +55,7 @@ jpeg-encoder = "0.6"
 
 # M3 标注：矢量光栅化用 tiny-skia；文字用 ab_glyph 直接从字体字节取轮廓。
 # 不引 image 全家桶：编解码已经在 core/export 里各自落地。
-tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 ab_glyph = "0.2"
 
 # M4：UI 与平台之间唯一的窗口句柄通道（§7.3），只传类型不碰平台代码。
