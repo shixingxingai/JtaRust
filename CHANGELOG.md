@@ -5,6 +5,23 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-09
+
+项目正式更名为 **FramePin**。
+
+### 变更
+
+- 项目、Cargo workspace 与 crate、二进制、窗口/托盘/单实例标识、配置与日志目录、
+  安装器与打包产物统一更名；
+- 首次启动自动迁移旧 `Pinframe` 配置、贴图位置与日志，并清理旧品牌自启项；
+- 新安装器 AppId 与安装目录按 FramePin 独立，卸载时可清理旧品牌迁移副本；
+- GitHub 仓库更名为 `shixingxingai/FramePin`，旧地址由 GitHub 自动重定向。
+
+### 工程
+
+- 打包产物统一为 `FramePin-x64.exe`、`FramePin-<version>-portable-x64.zip`；
+- 1.4.0 起 `dist` 发布产物随仓库提交，同时保留 GitHub Release 资产。
+
 ## [1.3.0] - 2026-12-08
 
 ### 新增
@@ -27,7 +44,7 @@
 
 ### 测试
 
-- `pinframe-core` 新增长截图场景测试：正常滚动、超长文档、固定头/脚、局部悬浮按钮、
+- `framepin-core` 新增长截图场景测试：正常滚动、超长文档、固定头/脚、局部悬浮按钮、
   滚动内容偶然对齐的背景带、渐变背景、滚动条裁剪、重复帧、内存预算、
   高清/标清与预览缩放；
 - 全工作区单元测试、`clippy -D warnings` 与 release 构建通过。
@@ -64,7 +81,7 @@
 
 ### 新增
 
-- **长截图预研**：新增 `pinframe-core::long_capture`（重叠检测/拼接/会话）与
+- **长截图预研**：新增 `framepin-core::long_capture`（重叠检测/拼接/会话）与
   `ScreenCapture::request_region` 平台接口，Windows 后端已实现严格区域抓取；
   后续接入长截图无需改动现有核心链路（设计说明见 `docs/long-capture.md`）。
 
@@ -107,7 +124,7 @@
 - **系统托盘**：托盘消息窗口改为可见的 `WS_EX_TOOLWINDOW | WS_POPUP` 窗口，
   修复 `SetForegroundWindow` 失败导致右键菜单刚弹出即被关闭的问题；
   左右键统一打开同一菜单，历史记录项灰显；设置窗口可正常唤起；
-- **箭头标注**：抽出 `pinframe-core` 共享的 `arrow_head` 几何，
+- **箭头标注**：抽出 `framepin-core` 共享的 `arrow_head` 几何，
   预览与导出统一为实心三角头部，修复头部过小、方向不一致的问题；
 - **设置窗口**：修复 release 构建下首帧空白（窗口创建早期的 `RedrawRequested`
   可能被丢弃），增加首帧重试机制；
@@ -137,7 +154,8 @@
 - 系统集成：托盘、6 个全局热键、单实例、开机自启、设置窗口、命令行；
 - 工程保障：CI 门禁、架构边界检查、隐私检查、release 打包脚本。
 
-[Unreleased]: ../../compare/v1.3.0...HEAD
+[Unreleased]: ../../compare/v1.4.0...HEAD
+[1.4.0]: ../../releases/tag/v1.4.0
 [1.3.0]: ../../releases/tag/v1.3.0
 [1.2.0]: ../../releases/tag/v1.2.0
 [1.1.1]: ../../releases/tag/v1.1.1

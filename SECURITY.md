@@ -10,7 +10,7 @@
 
 报告请包含：
 
-- 受影响版本（`pinframe --version` 或 Release 包名）；
+- 受影响版本（`framepin --version` 或 Release 包名）；
 - Windows 版本与安装形态（便携版 / 源码构建）；
 - 复现步骤与影响范围；
 - PoC（如有）。

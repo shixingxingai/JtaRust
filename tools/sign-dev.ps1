@@ -1,6 +1,6 @@
 # 开发期自签名（仅内部测试，不是正式发布签名）
 #
-# 用途：给本机产出的 pinframe.exe 加一个 CurrentUser 代码签名证书，
+# 用途：给本机产出的 framepin.exe 加一个 CurrentUser 代码签名证书，
 # 让内部机器上的 SmartScreen/EDR 至少能看出「签名者稳定」，便于观察误报是否变化。
 #
 # 注意：
@@ -8,12 +8,12 @@
 # - 正式分发必须换 OV/EV 证书（见 docs/release.md「签名与杀软误报」）；
 # - 不建议把自签名产物投给外部用户，否则会训练出「忽略签名警告」的习惯。
 #
-# 用法：pwsh tools/sign-dev.ps1 -File dist/pinframe-x64.exe
+# 用法：pwsh tools/sign-dev.ps1 -File dist/FramePin-x64.exe
 
 param(
     [Parameter(Mandatory = $true)]
     [string]$File,
-    [string]$Subject = "CN=Pinframe Dev"
+    [string]$Subject = "CN=FramePin Dev"
 )
 
 $ErrorActionPreference = "Stop"

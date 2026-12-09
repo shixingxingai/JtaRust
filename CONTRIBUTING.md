@@ -17,7 +17,7 @@ GNU 下部分 `windows-sys`（raw-dylib）版本编不过，依赖版本以 CI �
 
 ```bash
 cargo build
-cargo run -p pinframe-app
+cargo run -p framepin-app
 ```
 
 ## 提交前必须通过
@@ -26,21 +26,21 @@ cargo run -p pinframe-app
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p pinframe-xtask -- check-arch
-cargo run -p pinframe-xtask -- check-privacy
+cargo run -p framepin-xtask -- check-arch
+cargo run -p framepin-xtask -- check-privacy
 ```
 
 CI 在 Windows 上跑上述全部，外加 `cargo build --profile ci`、`cargo-deny` 许可证审计，
-以及覆盖率门禁（`pinframe-core` + `pinframe-platform` ≥70% 行覆盖）。
+以及覆盖率门禁（`framepin-core` + `framepin-platform` ≥70% 行覆盖）。
 
 ## 架构边界（硬性）
 
 `check-arch` 会阻断以下情况：
 
-- `pinframe-core` / `pinframe-ui` 出现 `windows::`、`HWND`、`VK_`、`objc2`、`%APPDATA%`；
-- `cfg(target_os)` 出现在 `pinframe-win` / `pinframe-app` 之外。
+- `framepin-core` / `framepin-ui` 出现 `windows::`、`HWND`、`VK_`、`objc2`、`%APPDATA%`；
+- `cfg(target_os)` 出现在 `framepin-win` / `framepin-app` 之外。
 
-新增平台相关代码请放在 `pinframe-win`，通过 `pinframe-platform` 的 trait 暴露。
+新增平台相关代码请放在 `framepin-win`，通过 `framepin-platform` 的 trait 暴露。
 理由见规格书 §15：v2 要加 macOS，边界一旦破了就得重写。
 
 ## 新增依赖

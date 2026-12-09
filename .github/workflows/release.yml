@@ -26,8 +26,8 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
-          cargo run -p pinframe-xtask -- check-arch
-          cargo run -p pinframe-xtask -- check-privacy
+          cargo run -p framepin-xtask -- check-arch
+          cargo run -p framepin-xtask -- check-privacy
 
       # cargo-deny-action 是 Docker 容器动作，Windows runner 不支持；
       # 用 taiki-e 安装二进制后直接执行，许可证与 advisory 检查保持不变。
@@ -43,7 +43,7 @@ jobs:
       - name: Coverage gate
         run: >
           cargo llvm-cov
-          -p pinframe-core -p pinframe-platform
+          -p framepin-core -p framepin-platform
           --lcov --output-path lcov.info
           --fail-under-lines 70
 
@@ -56,14 +56,14 @@ jobs:
         shell: pwsh
         env:
           SIGNTOOL: C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\signtool.exe
-          PINFRAME_PFX: ${{ secrets.PINFRAME_PFX_BASE64 }}
-          PINFRAME_PFX_PASSWORD: ${{ secrets.PINFRAME_PFX_PASSWORD }}
+          FRAMEPIN_PFX: ${{ secrets.FRAMEPIN_PFX_BASE64 }}
+          FRAMEPIN_PFX_PASSWORD: ${{ secrets.FRAMEPIN_PFX_PASSWORD }}
         run: |
           $version = "${{ github.ref_name }}".TrimStart('v')
-          if ($env:PINFRAME_PFX) {
-            $bytes = [Convert]::FromBase64String($env:PINFRAME_PFX)
-            [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\pinframe.pfx", $bytes)
-            $env:PINFRAME_PFX = "$env:RUNNER_TEMP\pinframe.pfx"
+          if ($env:FRAMEPIN_PFX) {
+            $bytes = [Convert]::FromBase64String($env:FRAMEPIN_PFX)
+            [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\framepin.pfx", $bytes)
+            $env:FRAMEPIN_PFX = "$env:RUNNER_TEMP\framepin.pfx"
           }
           ./tools/package.ps1 -Version $version -Targets x86_64-pc-windows-msvc
 

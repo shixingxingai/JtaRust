@@ -1,6 +1,6 @@
 # 社区行为准则
 
-Pinframe 希望成为一个对所有人都友好的开源项目。参与本项目的 Issue、Pull Request、
+FramePin 希望成为一个对所有人都友好的开源项目。参与本项目的 Issue、Pull Request、
 讨论与代码评审，即表示你同意遵守本准则。
 
 ## 我们的承诺
