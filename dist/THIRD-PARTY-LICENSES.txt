@@ -68,8 +68,8 @@ futures-core 0.3.34 — MIT OR Apache-2.0
 futures-task 0.3.34 — MIT OR Apache-2.0
 futures-util 0.3.34 — MIT OR Apache-2.0
 gethostname 1.1.0 — Apache-2.0
-getrandom 0.2.17 — MIT OR Apache-2.0
 getrandom 0.4.3 — MIT OR Apache-2.0
+getrandom 0.2.17 — MIT OR Apache-2.0
 gl_generator 0.14.0 — Apache-2.0
 glow 0.16.0 — MIT OR Apache-2.0 OR Zlib
 glutin_wgl_sys 0.6.1 — Apache-2.0
