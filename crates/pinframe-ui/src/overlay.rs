@@ -184,6 +184,8 @@ pub enum Outcome {
     Save(CaptureResult),
     /// 直接贴图（PIN-02，Ctrl+T）：调用方负责光栅化并创建贴图窗口。
     Pin(CaptureResult),
+    /// 滚动长截图（Ctrl+L）：调用方保留选区并启动自动滚动采集。
+    LongCapture(CaptureResult),
 }
 
 /// 未选区压暗：egui/wgpu 在线性空间混合，sRGB 下 alpha=210 才得到约 45% 原亮度（§9.2）。
@@ -199,7 +201,7 @@ const LABEL_BG: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 180);
 const LABEL_FONT_SIZE: f32 = 13.0;
 const TOOLBAR_MARGIN: i32 = 8;
 /// 工具栏估算尺寸（逻辑点）。实际尺寸由 egui 布局决定，定位用估算值 + 之后钳制。
-const TOOLBAR_ESTIMATE: (f32, f32) = (560.0, 112.0);
+const TOOLBAR_ESTIMATE: (f32, f32) = (640.0, 112.0);
 /// 放大镜：光标周围 15×15 像素、8× 放大（§9.2 的 8×8 邻域放大 8× 的落地版）。
 const MAG_HALF: i32 = 7;
 #[cfg(test)]
@@ -1228,6 +1230,9 @@ impl Overlay {
                             }
                             "t" => {
                                 self.finish_with(self.selection_screen(), Outcome::Pin);
+                            }
+                            "l" => {
+                                self.finish_with(self.selection_screen(), Outcome::LongCapture);
                             }
                             "a" if shift => self.select_monitor(),
                             "a" => {
@@ -2423,7 +2428,14 @@ impl Overlay {
                                 .on_hover_text(tr(I18nKey::OverlayPinHint))
                                 .clicked()
                             {
-                                action = Some(Outcome::Pin(result));
+                                action = Some(Outcome::Pin(result.clone()));
+                            }
+                            if ui
+                                .button(tr(I18nKey::OverlayLongCapture))
+                                .on_hover_text(tr(I18nKey::OverlayLongCaptureHint))
+                                .clicked()
+                            {
+                                action = Some(Outcome::LongCapture(result.clone()));
                             }
                             if ui
                                 .button(tr(I18nKey::OverlayCancel))

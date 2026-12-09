@@ -7,6 +7,7 @@
 //! `overlay` / `pin` / `settings` 自带的 `run()` 只给 CLI 一次性进程用。
 
 pub mod hub;
+pub mod long_capture;
 pub mod overlay;
 pub mod pin;
 pub mod settings;

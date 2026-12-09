@@ -37,6 +37,11 @@ pub struct SettingsView {
     pub theme: String,
     pub capture_backend: String,
     pub include_cursor: bool,
+    pub long_scroll_step: f32,
+    pub long_settle_ms: u32,
+    pub long_include_scrollbar: bool,
+    pub long_quality: String,
+    pub long_max_megapixels: u32,
     pub history_enabled: bool,
     pub history_max_items: u32,
 }
@@ -617,6 +622,55 @@ impl SettingsApp {
                                 ui.checkbox(
                                     &mut view.include_cursor,
                                     tr(I18nKey::SettingsIncludeCursor),
+                                );
+                            });
+
+                            collapsible_card(ui, tr(I18nKey::SettingsLongCapture), false, |ui| {
+                                let view = &mut self.options.view;
+                                let mut step_percent = (view.long_scroll_step * 100.0).round() as u32;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut step_percent, 25..=90)
+                                            .text(tr(I18nKey::SettingsLongScrollStep))
+                                            .suffix("%"),
+                                    )
+                                    .changed()
+                                {
+                                    view.long_scroll_step = step_percent as f32 / 100.0;
+                                }
+                                ui.add(
+                                    egui::Slider::new(&mut view.long_settle_ms, 80..=1500)
+                                        .text(tr(I18nKey::SettingsLongSettle)),
+                                );
+                                ui.checkbox(
+                                    &mut view.long_include_scrollbar,
+                                    tr(I18nKey::SettingsLongIncludeScrollbar),
+                                )
+                                .on_hover_text(tr(I18nKey::SettingsLongScrollbarHint));
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(I18nKey::SettingsLongQuality));
+                                    egui::ComboBox::from_id_salt("pinframe-long-quality")
+                                        .selected_text(if view.long_quality == "standard" {
+                                            tr(I18nKey::SettingsLongQualityStandard)
+                                        } else {
+                                            tr(I18nKey::SettingsLongQualityHigh)
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut view.long_quality,
+                                                "high".into(),
+                                                tr(I18nKey::SettingsLongQualityHigh),
+                                            );
+                                            ui.selectable_value(
+                                                &mut view.long_quality,
+                                                "standard".into(),
+                                                tr(I18nKey::SettingsLongQualityStandard),
+                                            );
+                                        });
+                                });
+                                ui.add(
+                                    egui::Slider::new(&mut view.long_max_megapixels, 8..=192)
+                                        .text(tr(I18nKey::SettingsLongMaxMegapixels)),
                                 );
                             });
 

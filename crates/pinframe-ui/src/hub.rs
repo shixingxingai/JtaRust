@@ -22,6 +22,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
+use crate::long_capture::{LongCaptureApp, LongCaptureJob};
 use crate::overlay::{FrozenFrame, Outcome, Overlay, OverlayOptions};
 use crate::pin::{PinApp, PinImage, PinOptions};
 use crate::settings::{SettingsApp, SettingsOptions};
@@ -35,6 +36,7 @@ pub enum UiCommand {
     Overlay(Box<OverlayJob>),
     Pins(PinJob),
     Settings(Box<SettingsJob>),
+    LongCapture(Box<LongCaptureJob>),
     Quit,
 }
 
@@ -83,6 +85,7 @@ pub struct Hub {
     overlay_reply: Option<Sender<Result<Outcome>>>,
     pins: Option<PinApp>,
     settings: Option<SettingsApp>,
+    long_capture: Option<LongCaptureApp>,
     /// 所有视图都空闲的起始时间；用于延迟回收 GPU 与隐藏窗口。
     idle_since: Option<Instant>,
 }
@@ -175,6 +178,30 @@ impl Hub {
             Err(err) => warn!(%err, "打开设置窗口失败"),
         }
     }
+
+    fn open_long_capture(&mut self, event_loop: &ActiveEventLoop, job: LongCaptureJob) {
+        if self.long_capture.is_some() {
+            warn!("已有长截图窗口，忽略重复任务");
+            if let Ok(mut shared) = job.shared.lock() {
+                shared.closed = true;
+            }
+            return;
+        }
+        let shared = job.shared.clone();
+        let mut app = LongCaptureApp::new(job);
+        match app.open(event_loop) {
+            Ok(()) => {
+                info!("长截图 HUD 已打开");
+                self.long_capture = Some(app);
+            }
+            Err(err) => {
+                warn!(%err, "打开长截图窗口失败");
+                if let Ok(mut shared) = shared.lock() {
+                    shared.closed = true;
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<UiCommand> for Hub {
@@ -189,6 +216,7 @@ impl ApplicationHandler<UiCommand> for Hub {
             UiCommand::Overlay(job) => self.open_overlay(event_loop, *job),
             UiCommand::Pins(job) => self.open_pins(event_loop, job),
             UiCommand::Settings(job) => self.open_settings(event_loop, *job),
+            UiCommand::LongCapture(job) => self.open_long_capture(event_loop, *job),
             UiCommand::Quit => {
                 // 覆盖层还开着时先给它一个取消结局，避免抓屏线程永远等下去。
                 self.finish_overlay();
@@ -247,6 +275,22 @@ impl ApplicationHandler<UiCommand> for Hub {
             if closed {
                 self.settings = None;
             }
+            return;
+        }
+
+        if self
+            .long_capture
+            .as_ref()
+            .is_some_and(|app| app.window_id() == Some(window_id))
+        {
+            let closed = self
+                .long_capture
+                .as_mut()
+                .is_some_and(|app| app.handle_event(event));
+            if closed {
+                info!("长截图窗口已关闭");
+                self.long_capture = None;
+            }
         }
     }
 
@@ -263,6 +307,14 @@ impl ApplicationHandler<UiCommand> for Hub {
         if self.settings.as_mut().is_some_and(SettingsApp::tick) {
             self.settings = None;
         }
+        if self
+            .long_capture
+            .as_mut()
+            .is_some_and(|app| app.tick(event_loop))
+        {
+            info!("长截图窗口已回收");
+            self.long_capture = None;
+        }
 
         // 穿透热区与位置持久化需要 50 ms 级轮询；其余时间保持 Wait，不空转。
         let mut next_wake = self
@@ -270,6 +322,15 @@ impl ApplicationHandler<UiCommand> for Hub {
             .as_ref()
             .is_some_and(PinApp::needs_poll)
             .then(|| Instant::now() + Duration::from_millis(50));
+        // 长截图 HUD 由后台线程写进度，UI 侧按 100 ms 轮询即可。
+        if self
+            .long_capture
+            .as_ref()
+            .is_some_and(LongCaptureApp::needs_poll)
+        {
+            let wake = Instant::now() + Duration::from_millis(100);
+            next_wake = Some(next_wake.map_or(wake, |current| current.min(wake)));
+        }
 
         // 空闲回收：没有任何视图在用 GPU 时，延迟释放隐藏覆盖层与共享设备，
         // 避免常驻进程在截图结束后长期占用显存/Private Bytes。
@@ -279,7 +340,8 @@ impl ApplicationHandler<UiCommand> for Hub {
             .is_none_or(|overlay| !overlay.is_active())
             && self.overlay_reply.is_none()
             && self.pins.is_none()
-            && self.settings.is_none();
+            && self.settings.is_none()
+            && self.long_capture.is_none();
         let has_cached_gpu = self.overlay.is_some() || crate::overlay::has_gpu();
         if idle && has_cached_gpu {
             let since = *self.idle_since.get_or_insert_with(Instant::now);

@@ -11,11 +11,19 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
 use pinframe_core::i18n::{Key, tr};
+use pinframe_core::long_capture::{
+    FrameView, LongCaptureError, LongCaptureSession, PushOutcome, ScrollAxis, StitchConfig,
+    downscale_rgba, preview_dimensions, resize_rgba_bilinear,
+};
 use pinframe_platform::{
     Autostart, ClipboardImage, FileDialog, HotkeyId, HotkeyManager, KeyCombo, MenuItem, Notifier,
-    Pointer, SaveOptions, ScreenCapture, SingleInstance, Tray, WindowExt,
+    Pointer, RawImage, SaveOptions, ScreenCapture, ScrollDirection, ScrollInput, SingleInstance,
+    Tray, WindowExt,
 };
 use pinframe_ui::hub::{self, OverlayJob, PinJob, SettingsJob, UiCommand};
+use pinframe_ui::long_capture::{
+    LongCaptureAction, LongCaptureJob, LongCapturePhase, LongCaptureShared, LongCaptureWindowHost,
+};
 use pinframe_ui::overlay::OverlayWindowHost;
 use pinframe_ui::pin::{PinPlacement, PinWindowHost, Rotation};
 use pinframe_win::{
@@ -392,8 +400,42 @@ impl OverlayWindowHost for AppOverlayHost {
     }
 }
 
-pub struct AppPinHost;
+/// 长截图 HUD/预览窗口的平台钩子：置顶、跳过任务栏、采集时对抓屏隐形。
+#[derive(Default)]
+struct AppLongCaptureHost {
+    window: Mutex<Option<WinWindow>>,
+}
 
+impl LongCaptureWindowHost for AppLongCaptureHost {
+    fn attach(
+        &self,
+        handle: raw_window_handle::RawWindowHandle,
+        hud: bool,
+    ) -> std::result::Result<(), String> {
+        let window = WinWindow::attach(handle).map_err(|err| err.to_string())?;
+        if hud {
+            window.set_skip_taskbar(true);
+            window.set_always_on_top(true);
+            // HUD 只用于显示进度和按钮，绝不能抢走目标窗口的焦点：
+            // 自动滚动依赖「焦点/悬停窗口」接收滚轮。
+            window.set_no_activate(true);
+        }
+        if let Ok(mut guard) = self.window.lock() {
+            *guard = Some(window);
+        }
+        Ok(())
+    }
+
+    fn set_capture_hidden(&self, on: bool) {
+        if let Ok(guard) = self.window.lock()
+            && let Some(window) = guard.as_ref()
+        {
+            window.set_capture_hidden(on);
+        }
+    }
+}
+
+pub struct AppPinHost;
 impl PinWindowHost for AppPinHost {
     fn attach(
         &self,
@@ -806,6 +848,26 @@ fn capture_flow(repeat: bool) -> Result<()> {
         }
         pinframe_ui::overlay::Outcome::Save(result) => (CommitTarget::Save, result.clone()),
         pinframe_ui::overlay::Outcome::Pin(result) => (CommitTarget::Pin, result.clone()),
+        pinframe_ui::overlay::Outcome::LongCapture(result) => {
+            let result = result.clone();
+            // 长截图自己会重新抓帧；先释放整屏冻结帧，给长图腾内存。
+            drop(frame);
+            remember_style(result.style);
+            transition(AppEvent::PointerUp { valid: true });
+            transition(AppEvent::LongCaptureStart);
+            let pinned = run_long_capture(&result, &config, &backend, font);
+            transition(AppEvent::LongCaptureDone);
+            match pinned {
+                Ok(Some((image, origin))) => create_pin(image, Some(origin)),
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(%err, "长截图失败");
+                    notify(tr(Key::NotifyCaptureFailedTitle), &user_message(&err));
+                }
+            }
+            pinframe_win::trim_working_set();
+            return Ok(());
+        }
     };
     remember_style(result.style);
 
@@ -867,6 +929,450 @@ fn show_overlay(
     receiver
         .recv_timeout(Duration::from_secs(300))
         .context("等待覆盖层结果超时")?
+}
+
+/// 长截图主流程：HUD → 自动滚动采集 → 拼接 → 预览/动作。
+fn run_long_capture(
+    result: &pinframe_ui::overlay::CaptureResult,
+    config: &Config,
+    backend: &WinBackend,
+    font: Option<&'static [u8]>,
+) -> Result<Option<(RawImage, PhysicalPoint)>> {
+    let rect = result.rect;
+    if rect.width < 32 || rect.height < 32 {
+        anyhow::bail!("长截图选区太小，请重新框选");
+    }
+    let center = PhysicalPoint::new(
+        rect.x + rect.width as i32 / 2,
+        rect.y + rect.height as i32 / 2,
+    );
+    let scale = backend
+        .monitor_at(center)
+        .ok()
+        .flatten()
+        .map(|monitor| monitor.scale)
+        .unwrap_or(1.0);
+    let factor = config.long_capture.quality().downscale_factor();
+    let trim_physical = if config.long_capture.include_scrollbar {
+        0
+    } else {
+        let configured = config.long_capture.scrollbar_width;
+        let auto = (17.0 * scale).round() as u32;
+        let width = if configured > 0 { configured } else { auto };
+        width.min(rect.width / 4)
+    };
+    let trim_frame = if trim_physical == 0 {
+        0
+    } else {
+        trim_physical.div_ceil(factor)
+    };
+    let viewport_w = rect.width.div_ceil(factor);
+    let viewport_h = rect.height.div_ceil(factor);
+    if viewport_w <= trim_frame + 8 || viewport_h < 24 {
+        anyhow::bail!("长截图选区太窄或被滚动条裁掉太多");
+    }
+    let min_overlap = 16.min(viewport_h / 8).max(4);
+    let stitch_config = StitchConfig {
+        axis: ScrollAxis::Vertical,
+        min_overlap,
+        max_overlap: viewport_h.saturating_sub(4).max(min_overlap),
+        max_frames: config.long_capture.max_frames.clamp(1, 200) as usize,
+        trim_edge: trim_frame,
+        max_output_bytes: config.long_capture.max_output_bytes(),
+    };
+    let desktop = backend.virtual_desktop_bounds()?;
+    let shared = Arc::new(Mutex::new(LongCaptureShared::new()));
+    hub::dispatch(UiCommand::LongCapture(Box::new(LongCaptureJob {
+        shared: shared.clone(),
+        region: rect,
+        desktop,
+        font,
+        host: Some(Arc::new(AppLongCaptureHost::default())),
+    })))?;
+
+    // 覆盖层/HUD 的隐藏与 DWM 合成都需要一点时间，先让画面稳定再抓首帧。
+    std::thread::sleep(Duration::from_millis(150));
+    let outcome = capture_scroll_and_preview(
+        rect,
+        center,
+        factor,
+        viewport_h,
+        stitch_config,
+        config,
+        backend,
+        &shared,
+    );
+    if let Err(err) = &outcome
+        && let Ok(mut shared) = shared.lock()
+    {
+        shared.phase = LongCapturePhase::Failed(user_message(err));
+        shared.busy = false;
+        shared.processing = false;
+        shared.touch();
+        // 错误窗保留给用户确认；托盘同时给出一次通知。
+    }
+    outcome
+}
+
+/// 采集 + 预览动作循环。光标还原只在采集阶段生效，预览时用户可以正常操作。
+#[allow(clippy::too_many_arguments)]
+fn capture_scroll_and_preview(
+    rect: PhysicalRect,
+    center: PhysicalPoint,
+    factor: u32,
+    viewport_h: u32,
+    stitch_config: StitchConfig,
+    config: &Config,
+    backend: &WinBackend,
+    shared: &Arc<Mutex<LongCaptureShared>>,
+) -> Result<Option<(RawImage, PhysicalPoint)>> {
+    let mut session = LongCaptureSession::new(stitch_config)?;
+    let mut notches = 1i32;
+    let target_step = (viewport_h as f32 * config.long_capture.scroll_step_ratio()).max(24.0);
+    let mut per_notch: Option<u32> = None;
+    let mut max_notches = 4i32;
+    let mut truncated = false;
+    let mut no_scroll = false;
+    let mut canceled = false;
+    let mut no_scroll_streak = 0u32;
+
+    {
+        let first = capture_region_once(backend, rect)?;
+        let outcome = push_captured_frame(&mut session, &first, factor)
+            .map_err(|err| anyhow::anyhow!("长截图首帧无效：{err}"))?;
+        update_long_progress(shared, &session, outcome);
+        drop(first);
+
+        'outer: loop {
+            let (cancel, finish) = {
+                let shared = shared
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (shared.cancel_requested, shared.finish_requested)
+            };
+            if cancel {
+                canceled = true;
+                break;
+            }
+            if finish {
+                break;
+            }
+            if session.frame_count() >= stitch_config.max_frames {
+                truncated = true;
+                break;
+            }
+            if let Err(err) = backend.scroll_at(center, notches, ScrollDirection::Vertical) {
+                warn!(%err, "长截图自动滚动失败");
+                truncated = true;
+                break;
+            }
+            tracing::debug!(notches, "长截图已发送滚轮");
+            std::thread::sleep(config.long_capture.settle());
+
+            let mut attempt = 0u32;
+            let mut progressed = false;
+            loop {
+                let (cancel, finish) = {
+                    let shared = shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (shared.cancel_requested, shared.finish_requested)
+                };
+                if cancel {
+                    canceled = true;
+                    break 'outer;
+                }
+                if finish {
+                    break 'outer;
+                }
+                let image = match capture_region_once(backend, rect) {
+                    Ok(image) => image,
+                    Err(err) => {
+                        warn!(%err, "长截图抓帧失败");
+                        truncated = true;
+                        break;
+                    }
+                };
+                match push_captured_frame(&mut session, &image, factor) {
+                    Ok(outcome) => {
+                        no_scroll_streak = 0;
+                        tracing::debug!(
+                            frames = session.frame_count(),
+                            step = outcome.step,
+                            overlap = ?outcome.overlap,
+                            total = outcome.total_length,
+                            "长截图帧已拼接"
+                        );
+                        if outcome.step > 0 {
+                            // 单格滚轮的实际像素是目标速度的基准；用它限制最大格数，
+                            // 避免「12 格」在某些应用里直接跳过整个视口导致没有重叠。
+                            if per_notch.is_none() && notches == 1 {
+                                let measured = outcome.step.max(1);
+                                per_notch = Some(measured);
+                                let ratio = config.long_capture.scroll_step_ratio();
+                                // 用「单格实测像素」限制最大格数，并额外留出至少 40% 视口的重叠；
+                                // 否则某些应用一次滚轮就跳过大半屏，直接失去重叠。
+                                let cap_ratio = ratio.min(0.6);
+                                max_notches = ((viewport_h as f32 * cap_ratio / measured as f32)
+                                    .floor() as i32)
+                                    .clamp(1, 12);
+                                tracing::debug!(
+                                    per_notch = measured,
+                                    max_notches,
+                                    "长截图自适应速度上限"
+                                );
+                            }
+                            if outcome.step > viewport_h.saturating_sub(16) && notches > 1 {
+                                max_notches = (notches - 1).max(1);
+                                notches = max_notches;
+                                tracing::debug!(max_notches, "长截图步长过大，已降低滚轮格数");
+                            } else {
+                                let next = (notches as f32 * target_step / outcome.step as f32)
+                                    .round()
+                                    .clamp(1.0, max_notches as f32)
+                                    as i32;
+                                notches = next;
+                            }
+                        }
+                        update_long_progress(shared, &session, outcome);
+                        progressed = true;
+                        break;
+                    }
+                    Err(LongCaptureError::NoScroll { .. }) => {
+                        tracing::debug!("长截图：帧没有变化");
+                        no_scroll_streak += 1;
+                        if no_scroll_streak >= 2 {
+                            no_scroll = session.frame_count() <= 1;
+                            break;
+                        }
+                        attempt += 1;
+                        if attempt > 2 {
+                            no_scroll = true;
+                            break;
+                        }
+                        // 平滑滚动/惯性可能还没结束：不重复发送滚轮，等一等再抓。
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    Err(LongCaptureError::NoOverlap { .. }) => {
+                        tracing::debug!("长截图：帧没有可识别的重叠");
+                        attempt += 1;
+                        if attempt > 1 {
+                            truncated = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    Err(
+                        LongCaptureError::FrameBudgetExceeded { .. }
+                        | LongCaptureError::MemoryBudgetExceeded { .. },
+                    ) => {
+                        truncated = true;
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    if canceled {
+        if let Ok(mut shared) = shared.lock() {
+            shared.closed = true;
+            shared.busy = false;
+            shared.processing = false;
+            shared.touch();
+        }
+        notify(tr(Key::AppName), tr(Key::LongCaptureCancelled));
+        return Ok(None);
+    }
+
+    if let Ok(mut shared) = shared.lock() {
+        shared.processing = true;
+        shared.touch();
+    }
+    let stitched = session.finish()?;
+    let (width, height, rgba) = stitched.into_parts();
+    let image = RawImage::from_rgba(width, height, rgba).context("长截图尺寸不一致")?;
+    let (preview_w, preview_h) = preview_dimensions(width, height, 8192);
+    let (_, _, preview_rgba) =
+        resize_rgba_bilinear(width, height, image.rgba.as_ref(), preview_w, preview_h)?;
+    let preview =
+        RawImage::from_rgba(preview_w, preview_h, preview_rgba).context("长截图预览尺寸不一致")?;
+    {
+        let mut shared = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        shared.phase = LongCapturePhase::Preview {
+            preview,
+            source_width: width,
+            source_height: height,
+        };
+        shared.frames = session.frame_count();
+        shared.length = height;
+        shared.truncated = truncated;
+        shared.no_scroll = no_scroll || session.frame_count() <= 1;
+        shared.processing = false;
+        shared.busy = false;
+        shared.touch();
+    }
+
+    let origin = PhysicalPoint::new(rect.x, rect.y);
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        let (closed, actions) = {
+            let mut shared = shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !shared.actions.is_empty() {
+                shared.busy = true;
+            }
+            (shared.closed, std::mem::take(&mut shared.actions))
+        };
+        if closed && actions.is_empty() {
+            break;
+        }
+        for action in actions {
+            let notice = match action {
+                LongCaptureAction::Save => match save_long_capture(&image, config) {
+                    Ok(Some(path)) => {
+                        format!("{}：{}", tr(Key::LongCaptureSaved), path.display())
+                    }
+                    Ok(None) => tr(Key::NotifySaveCancelled).to_owned(),
+                    Err(err) => user_message(&err),
+                },
+                LongCaptureAction::Copy => match backend.write_image(&image) {
+                    Ok(()) => tr(Key::LongCaptureCopied).to_owned(),
+                    Err(err) => user_message(&anyhow::Error::from(err)),
+                },
+                LongCaptureAction::Pin => {
+                    if let Ok(mut shared) = shared.lock() {
+                        shared.closed = true;
+                        shared.busy = false;
+                        shared.touch();
+                    }
+                    return Ok(Some((image.clone(), origin)));
+                }
+                LongCaptureAction::Share => match share_long_capture(&image, config, backend) {
+                    Ok(path) => format!("{}：{}", tr(Key::LongCaptureShared), path.display()),
+                    Err(err) => user_message(&err),
+                },
+            };
+            if let Ok(mut shared) = shared.lock() {
+                shared.busy = false;
+                shared.notice = Some(notice);
+                shared.touch();
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn capture_region_once(backend: &WinBackend, region: PhysicalRect) -> Result<RawImage> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    backend.request_region_no_cursor(region, sender)?;
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .context("等待区域抓取超时")?
+        .map_err(anyhow::Error::from)
+}
+
+/// 把抓屏结果按质量档位缩放后送入拼接会话。
+fn push_captured_frame(
+    session: &mut LongCaptureSession,
+    image: &RawImage,
+    factor: u32,
+) -> std::result::Result<PushOutcome, LongCaptureError> {
+    if factor > 1 {
+        let (width, height, rgba) =
+            downscale_rgba(image.width, image.height, image.rgba.as_ref(), factor)?;
+        session.push(FrameView::new(width, height, &rgba)?)
+    } else {
+        session.push(FrameView::new(
+            image.width,
+            image.height,
+            image.rgba.as_ref(),
+        )?)
+    }
+}
+
+fn update_long_progress(
+    shared: &Arc<Mutex<LongCaptureShared>>,
+    session: &LongCaptureSession,
+    outcome: PushOutcome,
+) {
+    if let Ok(mut shared) = shared.lock() {
+        shared.frames = session.frame_count();
+        shared.length = outcome.total_length;
+        shared.step = outcome.step;
+        shared.touch();
+    }
+}
+
+/// 长图另存为：JPG 不支持超过 65535 像素的高度，超高时自动改用 PNG。
+fn save_long_capture(image: &RawImage, config: &Config) -> Result<Option<std::path::PathBuf>> {
+    let format = pinframe_core::export::encode_for_format(&config.output.format);
+    let tall = image.height > u16::MAX as u32;
+    let extension = if tall { "png" } else { format };
+    let suggested = crate::save::suggested_name(config)?;
+    let default_name = if tall {
+        std::path::Path::new(&suggested)
+            .with_extension("png")
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("Pinframe.{extension}"))
+    } else {
+        suggested
+    };
+    let options = SaveOptions {
+        default_name,
+        extension: extension.to_owned(),
+        filter_name: tr(Key::SaveDialogFilter).to_owned(),
+    };
+    let Some(mut path) = WinFileDialog.save_file(&options)? else {
+        return Ok(None);
+    };
+    if tall
+        && !path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".png")
+    {
+        path.set_extension("png");
+    }
+    crate::save::save_image_to(&path, image, config)?;
+    info!(path = %path.display(), "长截图已保存");
+    Ok(Some(path))
+}
+
+/// 分享：保存到默认目录，复制路径并打开资源管理器选中文件。
+fn share_long_capture(
+    image: &RawImage,
+    config: &Config,
+    backend: &WinBackend,
+) -> Result<std::path::PathBuf> {
+    let mut effective = config.clone();
+    if effective.output.format.eq_ignore_ascii_case("jpg") && image.height > u16::MAX as u32 {
+        effective.output.format = "png".into();
+    }
+    let path = crate::save::save_image(image, &effective)?;
+    if let Err(err) = backend.write_text(&path.display().to_string()) {
+        warn!(%err, "复制长截图路径失败");
+    }
+    match std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{}", path.display()))
+        .spawn()
+    {
+        Ok(_) => {}
+        Err(err) => warn!(%err, "打开资源管理器失败"),
+    }
+    Ok(path)
 }
 
 fn request_fullscreen() {
@@ -977,6 +1483,12 @@ fn spawn_pin_file(path: &str) {
 /// - 覆盖层点「贴图」时传选区原点，保证成品与预览像素级对齐（不受光标位置影响）；
 /// - 剪贴板 / 文件贴图传 `None`，沿用「出现在光标处 + 恢复上次位置」的行为。
 fn create_pin(image: pinframe_platform::RawImage, anchor: Option<PhysicalPoint>) {
+    let ok = dispatch_pin(image, anchor);
+    transition(AppEvent::PinCreated(ok));
+}
+
+/// 只负责预算检查与投递，不碰应用状态；长截图预览里点「贴图」时复用它。
+fn dispatch_pin(image: RawImage, anchor: Option<PhysicalPoint>) -> bool {
     let config = config();
     let windows = pin_windows()
         .lock()
@@ -992,8 +1504,7 @@ fn create_pin(image: pinframe_platform::RawImage, anchor: Option<PhysicalPoint>)
     ) {
         warn!("贴图数量或总像素超出预算，已拒绝创建");
         notify(tr(Key::NotifyPinFailedTitle), tr(Key::NotifyPinBudget));
-        transition(AppEvent::PinCreated(false));
-        return;
+        return false;
     }
     let cursor = pinframe_win::cursor_position();
     let origin = anchor
@@ -1038,12 +1549,12 @@ fn create_pin(image: pinframe_platform::RawImage, anchor: Option<PhysicalPoint>)
         images: vec![item],
         options,
     }));
-    let ok = dispatched.is_ok();
     if let Err(err) = dispatched {
         warn!(%err, "投递贴图任务失败");
         notify(tr(Key::NotifyPinFailedTitle), &user_text(err.to_string()));
+        return false;
     }
-    transition(AppEvent::PinCreated(ok));
+    true
 }
 
 fn spawn_settings() {
@@ -1072,6 +1583,11 @@ fn spawn_settings() {
         theme: config.general.theme.clone(),
         capture_backend: config.capture.backend.clone(),
         include_cursor: config.capture.include_cursor,
+        long_scroll_step: config.long_capture.scroll_step_ratio(),
+        long_settle_ms: config.long_capture.settle_ms.clamp(80, 1500) as u32,
+        long_include_scrollbar: config.long_capture.include_scrollbar,
+        long_quality: config.long_capture.quality().as_str().to_string(),
+        long_max_megapixels: config.long_capture.max_megapixels.clamp(8, 192),
         history_enabled: config.history.enabled,
         history_max_items: config.history.max_items,
     };
@@ -1128,6 +1644,15 @@ fn spawn_settings() {
                 .map(|value| value.as_str().to_string())
                 .unwrap_or_else(|| "auto".into());
         updated.capture.include_cursor = next.include_cursor;
+        updated.long_capture.scroll_step = next.long_scroll_step.clamp(0.2, 0.9);
+        updated.long_capture.settle_ms = u64::from(next.long_settle_ms.clamp(80, 1500));
+        updated.long_capture.include_scrollbar = next.long_include_scrollbar;
+        updated.long_capture.quality = if next.long_quality.eq_ignore_ascii_case("standard") {
+            "standard".into()
+        } else {
+            "high".into()
+        };
+        updated.long_capture.max_megapixels = next.long_max_megapixels.clamp(8, 192);
         updated.history.enabled = next.history_enabled;
         updated.history.max_items = next.history_max_items.clamp(1, 200);
         if let Err(err) = updated.save(&config_path) {

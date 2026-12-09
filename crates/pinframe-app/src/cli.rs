@@ -415,6 +415,10 @@ fn capture_overlay() -> Result<i32> {
         pinframe_ui::overlay::Outcome::Selected(result) => (result, false, false),
         pinframe_ui::overlay::Outcome::Save(result) => (result, true, false),
         pinframe_ui::overlay::Outcome::Pin(result) => (result, false, true),
+        pinframe_ui::overlay::Outcome::LongCapture(_) => {
+            println!("长截图需要常驻 GUI 模式（无参数启动 Pinframe）");
+            return Ok(0);
+        }
     };
     let rect = result.rect;
 

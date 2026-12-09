@@ -20,7 +20,7 @@
 Freeze the screen with `F1`, annotate, and copy; pin clipboard images with `F3`.
 No account, no telemetry, no network access. Portable build available.
 
-> 当前发布：**1.2.0**（2026-12-08）。规格书修订 v0.6，变更见 [CHANGELOG.md](CHANGELOG.md)。
+> 当前发布：**1.3.0**（2026-12-08）。规格书修订 v0.6，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 为什么是 Pinframe
 
@@ -48,8 +48,9 @@ No account, no telemetry, no network access. Portable build available.
 1. 按 `F1`：屏幕冻结，拖拽框选；
 2. 按 `E` 选箭头（或 `Q/W/R/T/Y/U/I/0` 选其他工具），在选区内拖拽绘制；
 3. 按 `Enter` 复制；`Ctrl+S` 另存；`Ctrl+T` 贴到屏幕；
-4. 复制任意图片后按 `F3`，把图片钉在屏幕上；滚轮缩放、`Ctrl+滚轮` 调透明度；
-5. 托盘菜单或 `Ctrl+Shift+S` 打开设置。退出也用托盘菜单。
+4. 选区后按 `Ctrl+L`（或点工具栏「长截图」）自动滚动拼接整页；
+5. 复制任意图片后按 `F3`，把图片钉在屏幕上；滚轮缩放、`Ctrl+滚轮` 调透明度；
+6. 托盘菜单或 `Ctrl+Shift+S` 打开设置。退出也用托盘菜单。
 
 完整教程（安装、截图、标注、贴图、设置、命令行、FAQ）见 **[USAGE.md](USAGE.md)**。
 
@@ -65,7 +66,7 @@ No account, no telemetry, no network access. Portable build available.
 | `Ctrl+Shift+S` | 打开设置 |
 
 覆盖层内：`Q/W/E/R/T/Y/U/I/0` 切换工具，`Enter`/`Ctrl+C` 复制，`Ctrl+S` 另存，
-`Ctrl+T` 贴图，`Ctrl+Z`/`Ctrl+Y` 撤销/重做，`Esc` 分层回退。
+`Ctrl+T` 贴图，`Ctrl+L` 长截图，`Ctrl+Z`/`Ctrl+Y` 撤销/重做，`Esc` 分层回退。
 完整速查表见 [使用教程 §8](USAGE.md#8-热键速查)。
 
 ## 功能一览
@@ -73,6 +74,7 @@ No account, no telemetry, no network access. Portable build available.
 | 模块 | 能力 |
 | --- | --- |
 | 截图 | 冻结帧、窗口悬停选择、8 控制点选区、放大镜/坐标/色值、多显示器与高 DPI |
+| 长截图 | 自动滚动采集、无缝拼接、固定导航栏/底栏/悬浮按钮去重、滚动条裁剪、高清/标清、内存预算、预览与分享 |
 | 标注 | 9 工具、12 色面板、最近颜色、线宽 1–20、文字 IME、序号、撤销/重做、移动/缩放/删除 |
 | 输出 | 剪贴板（PNG + DIB 双格式）、PNG/JPG 另存、文件名模板、保存后复制路径 |
 | 贴图 | 拖动、缩放 10%–800%、透明度、阴影、90° 旋转、穿透、多张、位置记忆、像素预算 |
@@ -102,10 +104,10 @@ cargo build
 cargo run -p pinframe-app
 
 # release 打包（建议 pwsh 7）
-.\tools\package.ps1 -Version 1.2.0 -NoSign -Targets x86_64-pc-windows-msvc
+.\tools\package.ps1 -Version 1.3.0 -NoSign -Targets x86_64-pc-windows-msvc
 ```
 
-产物在 `dist\`：`pinframe-x64.exe`、`Pinframe-1.2.0-portable-x64.zip`、`SHA256SUMS.txt`。
+产物在 `dist\`：`pinframe-x64.exe`、`Pinframe-1.3.0-portable-x64.zip`、`SHA256SUMS.txt`。
 
 提交前门禁：
 

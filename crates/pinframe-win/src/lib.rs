@@ -29,7 +29,7 @@ use pinframe_core::geom::{PhysicalPoint, PhysicalRect};
 use pinframe_platform::{
     Autostart, CaptureBackend, CapturePreference, CaptureSender, CapturedFrame, ClipboardImage,
     HotkeyId, HotkeyManager, ImageSender, KeyCombo, MonitorInfo, PlatformError, Pointer, RawImage,
-    Result, ScreenCapture, WindowId,
+    Result, ScreenCapture, ScrollDirection, ScrollInput, WindowId,
 };
 use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, LPARAM, POINT, RECT, TRUE};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -52,9 +52,13 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint,
+    GA_ROOT, GetAncestor, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
+    SetCursorPos, SetForegroundWindow, WHEEL_DELTA, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WindowFromPoint,
 };
 
 /// `MONITORINFOF_PRIMARY`。windows-sys 0.52 没导出这个常量，按月 SDK 的定义手写。
@@ -486,6 +490,105 @@ impl ScreenCapture for WinBackend {
                 backend.schedule_wgc_idle_release();
             })
             .map_err(|err| PlatformError::Os(format!("创建区域捕获线程失败：{err}")))?;
+        Ok(())
+    }
+
+    fn request_region_no_cursor(&self, region: PhysicalRect, tx: ImageSender) -> Result<()> {
+        // 自动滚动会把光标停在目标窗口中间；长期抓取必须临时关掉光标合成，
+        // 否则每一帧都会把同一个箭头拼进长图。
+        let mut backend = self.clone();
+        backend.options.include_cursor = false;
+        backend.request_region(region, tx)
+    }
+}
+
+impl ScrollInput for WinBackend {
+    fn scroll_at(
+        &self,
+        point: PhysicalPoint,
+        notches: i32,
+        direction: ScrollDirection,
+    ) -> Result<()> {
+        if notches == 0 {
+            return Ok(());
+        }
+        let notches = notches.clamp(-20, 20);
+        let under = unsafe {
+            WindowFromPoint(POINT {
+                x: point.x,
+                y: point.y,
+            })
+        };
+        if under == 0 {
+            return Err(PlatformError::Os("选区中心没有可接收滚轮的窗口".into()));
+        }
+        // 优先用消息投递：不移动用户光标、不抢焦点，目标窗口是否在前台都能收到。
+        // 注意：一条 WM_MOUSEWHEEL 只代表「一格」，即使 wParam 里写多倍 delta，
+        // WPF/Chromium 也只按一格处理；因此这里按 notches 逐条投递。
+        let message = match direction {
+            ScrollDirection::Vertical => WM_MOUSEWHEEL,
+            ScrollDirection::Horizontal => WM_MOUSEHWHEEL,
+        };
+        let sign = notches.signum();
+        let delta = match direction {
+            // Windows 正滚轮 = 向上；对外约定正数 = 向页尾滚动。
+            ScrollDirection::Vertical => -sign * WHEEL_DELTA as i32,
+            ScrollDirection::Horizontal => sign * WHEEL_DELTA as i32,
+        };
+        let wparam = ((delta as i16 as u16) as usize) << 16;
+        let lparam = (((point.y as i16 as u16) as usize) << 16) | (point.x as i16 as u16) as usize;
+        let count = notches.unsigned_abs().min(20);
+        let mut posted_all = true;
+        for index in 0..count {
+            if unsafe { PostMessageW(under, message, wparam, lparam as isize) } == 0 {
+                posted_all = false;
+                break;
+            }
+            // 连续 PostMessage 会被 WPF 合并成一次滚动；留出一帧让每条消息各自生效。
+            if index + 1 < count {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        }
+        if !posted_all {
+            // 极少数窗口没有消息循环/被 UIPI 拦住：退回真实输入作为兜底。
+            // 这条路径会移动光标并把目标窗口提到前台，只在前者失败时使用。
+            let root = unsafe { GetAncestor(under, GA_ROOT) };
+            let target = if root == 0 { under } else { root };
+            unsafe {
+                let _ = SetForegroundWindow(target);
+                if SetCursorPos(point.x, point.y) == 0 {
+                    return Err(PlatformError::win32("移动光标", GetLastError()));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            for index in 0..count {
+                let input = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: delta as u32,
+                            dwFlags: match direction {
+                                ScrollDirection::Vertical => MOUSEEVENTF_WHEEL,
+                                ScrollDirection::Horizontal => MOUSEEVENTF_HWHEEL,
+                            },
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
+                if sent == 0 {
+                    return Err(PlatformError::win32("发送滚轮事件", unsafe {
+                        GetLastError()
+                    }));
+                }
+                if index + 1 < count {
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            }
+        }
         Ok(())
     }
 }

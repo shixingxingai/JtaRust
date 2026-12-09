@@ -14,6 +14,8 @@ pub enum AppState {
     Annotating,
     Committed,
     Pinning,
+    /// 长截图正在自动滚动采集；期间拒绝新的截图/贴图热键。
+    LongCapturing,
 }
 
 /// 全局热键的语义分类（平台层只给 `HotkeyId`）。
@@ -54,6 +56,10 @@ pub enum AppEvent {
     PinCloseAll,
     /// 覆盖层被用户取消（右上角关闭 / 空选区松手）。
     OverlayCancelled,
+    /// 覆盖层选择了「长截图」，开始自动滚动采集。
+    LongCaptureStart,
+    /// 长截图采集/预览流程结束（成功、取消或失败）。
+    LongCaptureDone,
     /// 抓屏或覆盖层初始化失败。
     CaptureAborted,
     /// 全屏截图（不进覆盖层）结束，用来把 Selecting 收回 Idle。
@@ -107,6 +113,7 @@ pub fn reduce(state: AppState, event: AppEvent) -> (AppState, Vec<Command>) {
 
         // ── Annotating ──────────────────────────────────────────────────
         (S::Annotating, E::Edit) => (S::Annotating, Vec::new()),
+        (S::Annotating, E::LongCaptureStart) => (S::LongCapturing, Vec::new()),
         (S::Annotating, E::Esc { annotations: true }) => {
             // 整批丢弃（一次按完），保留选区回到框选。
             (S::Selecting, vec![C::DiscardAnnotations])
@@ -129,6 +136,9 @@ pub fn reduce(state: AppState, event: AppEvent) -> (AppState, Vec<Command>) {
         // ── Pinning ─────────────────────────────────────────────────────
         (S::Pinning, E::PinCreated(true)) => (S::Idle, vec![C::ShowPin]),
         (S::Pinning, E::PinCreated(false)) => (S::Idle, vec![C::Notify("贴图创建失败")]),
+
+        // ── LongCapturing ───────────────────────────────────────────────
+        (S::LongCapturing, E::LongCaptureDone) => (S::Idle, Vec::new()),
 
         // ── 覆盖层独占输入：丢弃插队的贴图热键 ──────────────────────────
         (S::Selecting | S::Annotating | S::Committed, E::Hotkey(HotkeyKind::Pin)) => {
@@ -290,6 +300,18 @@ mod tests {
             &[],
         ),
         (
+            AppState::Annotating,
+            AppEvent::LongCaptureStart,
+            AppState::LongCapturing,
+            &[],
+        ),
+        (
+            AppState::LongCapturing,
+            AppEvent::LongCaptureDone,
+            AppState::Idle,
+            &[],
+        ),
+        (
             AppState::Selecting,
             AppEvent::Hotkey(HotkeyKind::Pin),
             AppState::Selecting,
@@ -350,7 +372,7 @@ mod tests {
                 index + 1
             );
         }
-        assert_eq!(MATRIX.len(), 24, "矩阵行数变化时必须同步 spec");
+        assert_eq!(MATRIX.len(), 26, "矩阵行数变化时必须同步 spec");
     }
 
     #[test]
@@ -360,6 +382,7 @@ mod tests {
             AppState::Selecting,
             AppState::Annotating,
             AppState::Committed,
+            AppState::LongCapturing,
         ] {
             let (next, commands) = reduce(state, AppEvent::Hotkey(HotkeyKind::Capture));
             assert_eq!(next, state);

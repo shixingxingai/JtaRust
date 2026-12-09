@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 /// v2：补 `capture.backend` / `capture.wgc_slow_threshold_ms` / `pin.max_total_megapixels` /
 /// `hotkeys.capture_full` / `hotkeys.open_settings`（M1 新增，加字段本身向后兼容，
 /// 但老文件不会自动写出新键，用户就发现不了这些开关——迁移时顺手重写一次）。
-pub const CURRENT_CONFIG_VERSION: u32 = 2;
+///
+/// v3：新增 `[long_capture]`（滚动步长、间隔、滚动条、清晰度、内存预算）。
+pub const CURRENT_CONFIG_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -21,6 +23,7 @@ pub struct Config {
     pub config_version: u32,
     pub general: GeneralConfig,
     pub capture: CaptureConfig,
+    pub long_capture: LongCaptureConfig,
     pub annotate: AnnotateConfig,
     pub output: OutputConfig,
     pub pin: PinConfig,
@@ -34,6 +37,7 @@ impl Default for Config {
             config_version: CURRENT_CONFIG_VERSION,
             general: GeneralConfig::default(),
             capture: CaptureConfig::default(),
+            long_capture: LongCaptureConfig::default(),
             annotate: AnnotateConfig::default(),
             output: OutputConfig::default(),
             pin: PinConfig::default(),
@@ -187,6 +191,96 @@ impl CaptureConfig {
             );
             CapturePreference::Auto
         })
+    }
+}
+
+/// 长截图（滚动截图）配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LongCaptureConfig {
+    /// 每次滚动的目标距离，占视口高度的比例（0.2~0.9）。越小越稳，帧数越多。
+    pub scroll_step: f32,
+    /// 滚动后等待界面稳定的毫秒数。
+    pub settle_ms: u64,
+    /// 是否把页面滚动条一起拼进长图。
+    pub include_scrollbar: bool,
+    /// 关闭「包含滚动条」时从右侧裁掉的物理像素；`0` 表示按 DPI 自动（17 DIP）。
+    pub scrollbar_width: u32,
+    /// `high` | `standard`（标清按 2×2 盒式降采样，内存减到 1/4）。
+    pub quality: String,
+    /// 最多抓多少帧。
+    pub max_frames: u32,
+    /// 长图输出像素上限（MP）。超出时保留已完成部分，避免进程被大图拖垮。
+    pub max_megapixels: u32,
+}
+
+impl Default for LongCaptureConfig {
+    fn default() -> Self {
+        Self {
+            scroll_step: 0.6,
+            settle_ms: 250,
+            include_scrollbar: false,
+            scrollbar_width: 0,
+            quality: "high".into(),
+            max_frames: 100,
+            max_megapixels: 96,
+        }
+    }
+}
+
+impl LongCaptureConfig {
+    pub fn quality(&self) -> CaptureQuality {
+        CaptureQuality::parse(&self.quality)
+    }
+
+    /// 滚动比例夹到可稳定识别的区间；配置写错时不 panic。
+    pub fn scroll_step_ratio(&self) -> f32 {
+        if self.scroll_step.is_finite() {
+            self.scroll_step.clamp(0.2, 0.9)
+        } else {
+            0.6
+        }
+    }
+
+    pub fn settle(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.settle_ms.clamp(60, 5_000))
+    }
+
+    /// 输出预算：MP × 4 字节，硬上限 512 MB，防止极端配置把内存打满。
+    pub fn max_output_bytes(&self) -> usize {
+        let bytes = u64::from(self.max_megapixels.clamp(1, 192)) * 4_000_000;
+        bytes.min(512 * 1024 * 1024) as usize
+    }
+}
+
+/// 长截图清晰度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureQuality {
+    High,
+    Standard,
+}
+
+impl CaptureQuality {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" | "std" | "sd" | "low" => Self::Standard,
+            _ => Self::High,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Standard => "standard",
+        }
+    }
+
+    /// 在拼接前对每一帧做的整数倍降采样。
+    pub const fn downscale_factor(self) -> u32 {
+        match self {
+            Self::High => 1,
+            Self::Standard => 2,
+        }
     }
 }
 
@@ -410,5 +504,26 @@ mod tests {
         assert!(text.contains("backend = \"auto\""), "{text}");
         assert!(text.contains("max_total_megapixels"), "{text}");
         assert!(text.contains("capture_full"), "{text}");
+        assert!(text.contains("[long_capture]"), "{text}");
+    }
+
+    #[test]
+    fn long_capture_defaults_and_quality_parsing() {
+        let config = Config::default();
+        assert_eq!(config.long_capture.scroll_step, 0.6);
+        assert_eq!(config.long_capture.settle_ms, 250);
+        assert!(!config.long_capture.include_scrollbar);
+        assert_eq!(config.long_capture.quality(), CaptureQuality::High);
+        assert_eq!(config.long_capture.quality().downscale_factor(), 1);
+        assert_eq!(config.long_capture.max_output_bytes(), 96 * 4_000_000);
+
+        let mut config = Config::default();
+        config.long_capture.scroll_step = 0.99;
+        assert_eq!(config.long_capture.scroll_step_ratio(), 0.9);
+        config.long_capture.quality = "STANDARD".into();
+        assert_eq!(config.long_capture.quality(), CaptureQuality::Standard);
+        assert_eq!(config.long_capture.quality().downscale_factor(), 2);
+        config.long_capture.max_megapixels = 999;
+        assert_eq!(config.long_capture.max_output_bytes(), 512 * 1024 * 1024);
     }
 }

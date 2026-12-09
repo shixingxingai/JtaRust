@@ -284,6 +284,38 @@ pub trait ScreenCapture: Send + Sync {
         let _ = (region, tx);
         Err(PlatformError::NotImplemented("区域抓取"))
     }
+
+    /// 长截图专用：抓取区域但**不把鼠标光标画进画面**。
+    ///
+    /// 自动滚动需要把光标放到目标窗口上；如果用户开启了「捕获鼠标光标」，
+    /// 每一帧都会把同一个箭头拼进长图。默认实现退回普通区域抓取。
+    fn request_region_no_cursor(&self, region: PhysicalRect, tx: ImageSender) -> Result<()> {
+        self.request_region(region, tx)
+    }
+}
+
+/// 滚轮方向（长截图的自动滚动）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollDirection {
+    Vertical,
+    Horizontal,
+}
+
+/// 输入注入能力（长截图自动滚动）。
+///
+/// 实现在平台 crate 内部（Windows 用 `SendInput`），上层只描述「在哪个屏幕坐标、
+/// 向哪个方向滚几格」，不接触 `MOUSEINPUT` 之类的原生类型。
+pub trait ScrollInput: Send + Sync {
+    /// 向 `point` 下的目标窗口发送滚轮。`notches` 正数表示向下/向右滚动。
+    ///
+    /// 实现应尽量使用消息投递而不是真实鼠标输入：长截图不应移动用户光标，
+    /// 也不应依赖目标窗口当前是否拥有焦点。
+    fn scroll_at(
+        &self,
+        point: PhysicalPoint,
+        notches: i32,
+        direction: ScrollDirection,
+    ) -> Result<()>;
 }
 
 /// 窗口级命中结果（CAP-05）。`rect` 是 DWM 扩展边框，不是 `GetWindowRect`。
