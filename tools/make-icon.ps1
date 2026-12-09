@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-  Generate FramePin's app icon (fresh / minimal mint + teal) as SVG preview, PNG and multi-size ICO.
+  Generate JtaRust's app icon (fresh / minimal mint + teal) as SVG preview, PNG and multi-size ICO.
 .DESCRIPTION
   Draws each size from the same normalized 256-unit geometry instead of downscaling one bitmap,
   so 16 px and 20 px stay crisp. Output:
     assets/icons/app.svg   (hand-maintained vector source)
     assets/icons/app.png   (512 px store/readme preview)
     assets/icons/app.ico   (16/20/24/32/40/48/64/128/256, PNG-compressed entries)
-  The .ico is embedded into framepin.exe by crates/framepin-app/build.rs.
+  The .ico is embedded into jta-rust.exe by crates/jta-rust-app/build.rs.
 #>
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot)

@@ -15,8 +15,8 @@ body:
     id: version
     attributes:
       label: 版本
-      description: Release 包名，或 `framepin --version` 的输出
-      placeholder: "例：0.2.0 / FramePin-0.2.0-portable-x64.zip"
+      description: Release 包名，或 `jta-rust --version` 的输出
+      placeholder: "例：0.2.0 / JtaRust-0.2.0-portable-x64.zip"
     validations:
       required: true
 
@@ -80,7 +80,7 @@ body:
     attributes:
       label: 日志与截图
       description: |
-        日志位于 `%LOCALAPPDATA%\FramePin\logs\`（保留 7 天）。
+        日志位于 `%LOCALAPPDATA%\JtaRust\logs\`（保留 7 天）。
         可把相关片段粘贴到这里；截图/录屏可直接拖入 Issue。
       placeholder: 粘贴日志片段，或说明截图已附上
     validations:

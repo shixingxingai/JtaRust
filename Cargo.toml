@@ -1,28 +1,28 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/framepin-core",
-    "crates/framepin-platform",
-    "crates/framepin-win",
-    "crates/framepin-ui",
-    "crates/framepin-app",
-    "crates/framepin-xtask",
+    "crates/jta-rust-core",
+    "crates/jta-rust-platform",
+    "crates/jta-rust-win",
+    "crates/jta-rust-ui",
+    "crates/jta-rust-app",
+    "crates/jta-rust-xtask",
 ]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 # MSRV 只声明我们真正验证过的版本（= rust-toolchain.toml 的 channel）。
 # 没有 CI 覆盖的更低版本不写进这里，否则是虚假承诺。
 rust-version = "1.99.1"
 license = "MIT OR Apache-2.0"
-authors = ["FramePin contributors"]
+authors = ["JtaRust contributors"]
 
 [workspace.dependencies]
-framepin-core = { version = "1.4.0", path = "crates/framepin-core" }
-framepin-platform = { version = "1.4.0", path = "crates/framepin-platform" }
-framepin-win = { version = "1.4.0", path = "crates/framepin-win" }
-framepin-ui = { version = "1.4.0", path = "crates/framepin-ui" }
+jta-rust-core = { version = "1.5.0", path = "crates/jta-rust-core" }
+jta-rust-platform = { version = "1.5.0", path = "crates/jta-rust-platform" }
+jta-rust-win = { version = "1.5.0", path = "crates/jta-rust-win" }
+jta-rust-ui = { version = "1.5.0", path = "crates/jta-rust-ui" }
 
 anyhow = "1"
 thiserror = "2"
@@ -87,7 +87,7 @@ windows-sys = { version = "0.52", features = [
 
 # WGC（Windows.Graphics.Capture）是 WinRT API，`windows-sys` 只覆盖 Win32，拿不到
 # `GraphicsCaptureItem` 这类类型，所以 WGC 那一条路径用官方 `windows` crate。
-# 两套绑定都只在 `framepin-win` 内部使用，导出边界不受影响（§7.1 的说明）。
+# 两套绑定都只在 `jta-rust-win` 内部使用，导出边界不受影响（§7.1 的说明）。
 windows = { version = "0.61", features = [
     "Foundation",
     "Graphics_Capture",

@@ -589,80 +589,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
-name = "framepin-app"
-version = "1.4.0"
-dependencies = [
- "anyhow",
- "directories",
- "framepin-core",
- "framepin-platform",
- "framepin-ui",
- "framepin-win",
- "image",
- "raw-window-handle",
- "serde",
- "time",
- "toml 0.8.23",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "winresource",
-]
-
-[[package]]
-name = "framepin-core"
-version = "1.4.0"
-dependencies = [
- "ab_glyph",
- "jpeg-encoder",
- "png",
- "tiny-skia",
-]
-
-[[package]]
-name = "framepin-platform"
-version = "1.4.0"
-dependencies = [
- "framepin-core",
- "raw-window-handle",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "framepin-ui"
-version = "1.4.0"
-dependencies = [
- "anyhow",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "framepin-core",
- "framepin-platform",
- "pollster",
- "raw-window-handle",
- "tracing",
- "wgpu",
- "winit",
-]
-
-[[package]]
-name = "framepin-win"
-version = "1.4.0"
-dependencies = [
- "framepin-core",
- "framepin-platform",
- "png",
- "raw-window-handle",
- "tracing",
- "windows 0.61.3",
- "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "framepin-xtask"
-version = "1.4.0"
-
-[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -945,6 +871,80 @@ dependencies = [
  "futures-util",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "jta-rust-app"
+version = "1.5.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "image",
+ "jta-rust-core",
+ "jta-rust-platform",
+ "jta-rust-ui",
+ "jta-rust-win",
+ "raw-window-handle",
+ "serde",
+ "time",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "winresource",
+]
+
+[[package]]
+name = "jta-rust-core"
+version = "1.5.0"
+dependencies = [
+ "ab_glyph",
+ "jpeg-encoder",
+ "png",
+ "tiny-skia",
+]
+
+[[package]]
+name = "jta-rust-platform"
+version = "1.5.0"
+dependencies = [
+ "jta-rust-core",
+ "raw-window-handle",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "jta-rust-ui"
+version = "1.5.0"
+dependencies = [
+ "anyhow",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "jta-rust-core",
+ "jta-rust-platform",
+ "pollster",
+ "raw-window-handle",
+ "tracing",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "jta-rust-win"
+version = "1.5.0"
+dependencies = [
+ "jta-rust-core",
+ "jta-rust-platform",
+ "png",
+ "raw-window-handle",
+ "tracing",
+ "windows 0.61.3",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "jta-rust-xtask"
+version = "1.5.0"
 
 [[package]]
 name = "khronos-egl"

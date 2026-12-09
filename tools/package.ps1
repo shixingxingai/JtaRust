@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  FramePin 发版打包（规格书 §10.2 / §10.4）。
+  JtaRust 发版打包（规格书 §10.2 / §10.4）。
 .DESCRIPTION
   构建 x64/arm64 release、可选 Authenticode 签名、可选 Inno Setup 安装包与 SBOM，
   最后生成 SHA256SUMS。缺少证书或工具时不会失败，而是把该步骤标成 SKIP 并说明原因。
@@ -12,7 +12,7 @@
   要构建的目标，默认 x64 + arm64。
 #>
 param(
-    [string]$Version = "1.4.0",
+    [string]$Version = "1.5.0",
     [switch]$NoSign,
     [string[]]$Targets = @("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
 )
@@ -22,23 +22,23 @@ $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root "dist"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-$env:FRAMEPIN_VERSION = $Version
+$env:JTARUST_VERSION = $Version
 $artifacts = @()
 
 foreach ($target in $Targets) {
     Write-Host "==> cargo build --release --target $target"
-    & cargo build --manifest-path (Join-Path $root "Cargo.toml") --release --target $target -p framepin-app
+    & cargo build --manifest-path (Join-Path $root "Cargo.toml") --release --target $target -p jta-rust-app
     if ($LASTEXITCODE -ne 0) { throw "构建 $target 失败" }
 
-    $source = Join-Path $root "target/$target/release/framepin.exe"
+    $source = Join-Path $root "target/$target/release/jta-rust.exe"
     if (-not (Test-Path $source)) { throw "找不到产物：$source" }
     $short = if ($target -like "aarch64*") { "arm64" } else { "x64" }
-    $destination = Join-Path $dist "FramePin-$short.exe"
+    $destination = Join-Path $dist "JtaRust-$short.exe"
     Copy-Item -Force $source $destination
     $artifacts += $destination
 
     # 便携版 zip：exe + 许可/隐私文件，解压即用（§10.3）。
-    $portable = Join-Path $dist "FramePin-$Version-portable-$short.zip"
+    $portable = Join-Path $dist "JtaRust-$Version-portable-$short.zip"
     $portableFiles = @($destination)
     foreach ($legal in @("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "PRIVACY.md")) {
         $sourceLegal = Join-Path $root $legal
@@ -50,21 +50,21 @@ foreach ($target in $Targets) {
 
 if (-not $NoSign) {
     $signtool = $env:SIGNTOOL
-    $pfx = $env:FRAMEPIN_PFX
-    $password = $env:FRAMEPIN_PFX_PASSWORD
+    $pfx = $env:JTARUST_PFX
+    $password = $env:JTARUST_PFX_PASSWORD
     if ($signtool -and $pfx -and $password -and (Test-Path $signtool)) {
         foreach ($file in $artifacts) {
             & $signtool sign /f $pfx /p $password /fd sha256 /tr http://timestamp.digicert.com /td sha256 $file
             if ($LASTEXITCODE -ne 0) { throw "签名失败：$file" }
         }
     } else {
-        Write-Warning "SKIP 签名：需要 SIGNTOOL / FRAMEPIN_PFX / FRAMEPIN_PFX_PASSWORD（见 docs/release.md）。"
+        Write-Warning "SKIP 签名：需要 SIGNTOOL / JTARUST_PFX / JTARUST_PFX_PASSWORD（见 docs/release.md）。"
     }
 } else {
     Write-Warning "SKIP 签名：显式指定了 -NoSign。"
 }
 
-$iss = Join-Path $root "installer/FramePin.iss"
+$iss = Join-Path $root "installer/JtaRust.iss"
 $iscc = $env:ISCC
 if (-not $iscc) {
     $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -75,11 +75,11 @@ if (Test-Path $iscc) {
         # 安装包是可选交付物：编译失败不应阻断便携版/校验和的发布。
         Write-Warning "SKIP 安装包：Inno Setup 编译失败（便携版继续发布）。"
     } else {
-        $setup = Get-ChildItem -Path $dist -Filter "FramePin-setup-$Version.exe" | Select-Object -First 1
+        $setup = Get-ChildItem -Path $dist -Filter "JtaRust-setup-$Version.exe" | Select-Object -First 1
         if ($setup) {
             $artifacts += $setup.FullName
-            if (-not $NoSign -and $env:SIGNTOOL -and $env:FRAMEPIN_PFX) {
-                & $env:SIGNTOOL sign /f $env:FRAMEPIN_PFX /p $env:FRAMEPIN_PFX_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $setup.FullName
+            if (-not $NoSign -and $env:SIGNTOOL -and $env:JTARUST_PFX) {
+                & $env:SIGNTOOL sign /f $env:JTARUST_PFX /p $env:JTARUST_PFX_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $setup.FullName
             }
         }
     }
@@ -117,7 +117,7 @@ if (Get-Command cargo-about -ErrorAction SilentlyContinue) {
 if (-not (Test-Path $licenseFile) -or (Get-Item $licenseFile).Length -eq 0) {
     $metadata = & cargo metadata --format-version 1 --manifest-path (Join-Path $root "Cargo.toml") | ConvertFrom-Json
     $lines = foreach ($package in ($metadata.packages | Sort-Object name)) {
-        if ($package.name -like "framepin-*") { continue }
+        if ($package.name -like "jta-rust-*") { continue }
         "{0} {1} — {2}" -f $package.name, $package.version, ($package.license ?? "UNKNOWN")
     }
     Set-Content -Path $licenseFile -Value $lines -Encoding utf8

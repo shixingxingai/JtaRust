@@ -1,4 +1,4 @@
-# FramePin 使用教程
+# JtaRust 使用教程
 
 > 适用版本：0.2.x（Windows 10 1809+ / Windows 11）
 > 第一次使用建议按 §1 → §3 → §5 的顺序读一遍，大约 10 分钟。
@@ -24,15 +24,15 @@
 
 ### 1.1 便携版（推荐）
 
-1. 打开仓库的 **Releases** 页面，下载 `FramePin-<版本>-portable-x64.zip`；
+1. 打开仓库的 **Releases** 页面，下载 `JtaRust-<版本>-portable-x64.zip`；
 2. **解压到任意目录**（不要直接在压缩包里双击运行）；
-3. 双击 `framepin.exe`；
+3. 双击 `jta-rust.exe`；
 4. 程序没有主窗口，会常驻系统托盘（任务栏右下角）。如果看不到图标，点一下 `^` 展开折叠区。
 
 > 当前构建**未做 Authenticode 签名**，Windows SmartScreen 可能提示"未知发布者"。
 > 这是未签名程序的正常提示；介意的话可以用源码自行构建，或在 Release 页面核对 `SHA256SUMS.txt`。
 
-便携模式（可选）：在 `framepin.exe` 同目录新建一个空文件 `portable.flag`，
+便携模式（可选）：在 `jta-rust.exe` 同目录新建一个空文件 `portable.flag`，
 配置与日志就会写到 exe 目录的 `config.toml` / `logs\`，不再写 `%APPDATA%`。
 
 ### 1.2 从源码构建
@@ -47,16 +47,16 @@
 
 ```powershell
 cargo build
-cargo run -p framepin-app
+cargo run -p jta-rust-app
 ```
 
 release 打包（建议使用 PowerShell 7，即 `pwsh`）：
 
 ```powershell
-.\tools\package.ps1 -Version 1.4.0 -NoSign -Targets x86_64-pc-windows-msvc
+.\tools\package.ps1 -Version 1.5.0 -NoSign -Targets x86_64-pc-windows-msvc
 ```
 
-产物在 `dist\`：`FramePin-x64.exe`、`FramePin-<版本>-portable-x64.zip`、`SHA256SUMS.txt`。
+产物在 `dist\`：`JtaRust-x64.exe`、`JtaRust-<版本>-portable-x64.zip`、`SHA256SUMS.txt`。
 
 > 本机没有 MSVC 链接器时可临时 `rustup override set stable-x86_64-pc-windows-gnu` 降级到 GNU，
 > 但 GNU 下部分 `windows-sys` 版本编不过，依赖与发布以 CI 的 MSVC 结果为准。
@@ -65,7 +65,7 @@ release 打包（建议使用 PowerShell 7，即 `pwsh`）：
 
 ## 2. 托盘与主入口
 
-FramePin 启动后没有主窗口，所有入口都在托盘菜单和全局热键：
+JtaRust 启动后没有主窗口，所有入口都在托盘菜单和全局热键：
 
 | 入口 | 说明 |
 | --- | --- |
@@ -329,7 +329,7 @@ flowchart LR
 | 保存后复制路径 | 另存为后把文件路径写入剪贴板 |
 | 默认颜色 / 默认线宽 | 覆盖层标注的初始样式 |
 
-文件名模板示例：`FramePin_{yyyyMMdd}_{HHmmss}` → `FramePin_20261206_203015.png`。
+文件名模板示例：`JtaRust_{yyyyMMdd}_{HHmmss}` → `JtaRust_20261206_203015.png`。
 模板里的路径分隔符会被替换成下划线，空模板会回退到默认时间戳文件名。
 
 ### 6.6 贴图与系统
@@ -355,14 +355,14 @@ flowchart LR
 
 | 命令 | 作用 |
 | --- | --- |
-| `framepin.exe` | 常驻托盘（GUI 模式） |
-| `framepin.exe --capture` | 冻结屏幕并打开选区覆盖层（等同 `F1`） |
-| `framepin.exe --capture-full` | 截取光标所在显示器并直接复制到剪贴板 |
-| `framepin.exe --pin <file>` | 把本地 PNG/JPG 贴到屏幕 |
-| `framepin.exe --probe` | 打印显示器、抓屏后端与冷/热抓屏耗时（开发诊断） |
-| `framepin.exe --reset-config` | 备份并重建默认配置 |
-| `framepin.exe --version` / `-V` | 打印版本 |
-| `framepin.exe --help` / `-h` | 打印帮助 |
+| `jta-rust.exe` | 常驻托盘（GUI 模式） |
+| `jta-rust.exe --capture` | 冻结屏幕并打开选区覆盖层（等同 `F1`） |
+| `jta-rust.exe --capture-full` | 截取光标所在显示器并直接复制到剪贴板 |
+| `jta-rust.exe --pin <file>` | 把本地 PNG/JPG 贴到屏幕 |
+| `jta-rust.exe --probe` | 打印显示器、抓屏后端与冷/热抓屏耗时（开发诊断） |
+| `jta-rust.exe --reset-config` | 备份并重建默认配置 |
+| `jta-rust.exe --version` / `-V` | 打印版本 |
+| `jta-rust.exe --help` / `-h` | 打印帮助 |
 
 已有实例在运行时，`--capture`、`--capture-full`、`--pin` 会通过单实例通道转发给已有实例，
 不会启动第二个托盘。
@@ -430,8 +430,8 @@ flowchart LR
 
 | 内容 | 默认位置 |
 | --- | --- |
-| 配置 | `%APPDATA%\FramePin\config.toml` |
-| 日志 | `%LOCALAPPDATA%\FramePin\logs\`（按天轮转，保留 7 天） |
+| 配置 | `%APPDATA%\JtaRust\config.toml` |
+| 日志 | `%LOCALAPPDATA%\JtaRust\logs\`（按天轮转，保留 7 天） |
 | 便携模式 | exe 同目录放 `portable.flag`，配置与日志改存 exe 目录 |
 
 常用配置项：
@@ -457,7 +457,7 @@ include_cursor = false
 [output]
 format = "png"
 jpg_quality = 92
-filename_template = "FramePin_{yyyyMMdd}_{HHmmss}"
+filename_template = "JtaRust_{yyyyMMdd}_{HHmmss}"
 ```
 
 - 配置损坏时会自动备份为 `config.toml.bak`（再次损坏会递增后缀），然后重建默认配置；
@@ -480,7 +480,7 @@ filename_template = "FramePin_{yyyyMMdd}_{HHmmss}"
 
 ### Q2：托盘图标找不到？
 
-Windows 11 默认把新图标收进 `^` 溢出面板。点 `^` 找到 FramePin 图标；
+Windows 11 默认把新图标收进 `^` 溢出面板。点 `^` 找到 JtaRust 图标；
 如果希望常驻任务栏：Windows 11 在「设置 → 个性化 → 任务栏 → 其他系统托盘图标」里打开，
 Windows 10 在「设置 → 个性化 → 任务栏 → 选择哪些图标显示在任务栏上」里打开。
 
@@ -494,7 +494,7 @@ Windows 10 在「设置 → 个性化 → 任务栏 → 选择哪些图标显示
 
 - 设置里保存后会写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`；
 - 部分安全软件会拦截注册表写入，先看托盘气泡是否提示失败；
-- 也可以在「任务管理器 → 启动应用」里确认 FramePin 是否被禁用。
+- 也可以在「任务管理器 → 启动应用」里确认 JtaRust 是否被禁用。
 
 ### Q5：中文输入法打不出字 / 候选框位置不对？
 
@@ -508,7 +508,7 @@ Windows 10 在「设置 → 个性化 → 任务栏 → 选择哪些图标显示
 
 ### Q7：截图保存到哪里了？
 
-默认保存到系统图片目录下的 `FramePin` 子目录，文件名由「输出与标注 → 文件名模板」决定。
+默认保存到系统图片目录下的 `JtaRust` 子目录，文件名由「输出与标注 → 文件名模板」决定。
 按 `Ctrl+S` 时会弹出原生「另存为」对话框，可以临时改目录和文件名。
 开启「保存后复制路径」后，保存完成会把完整路径写入剪贴板。
 
@@ -533,9 +533,9 @@ Windows 10 在「设置 → 个性化 → 任务栏 → 选择哪些图标显示
 
 - 退出：托盘菜单 →「退出」；
 - 便携版卸载：退出程序后删除解压目录即可；
-- 清理配置与日志（可选）：删除 `%APPDATA%\FramePin` 与 `%LOCALAPPDATA%\FramePin`；
+- 清理配置与日志（可选）：删除 `%APPDATA%\JtaRust` 与 `%LOCALAPPDATA%\JtaRust`；
 - 如果开启过开机自启，先到设置里关闭，或删除注册表
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `FramePin` 值。
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `JtaRust` 值。
 
 ---
 

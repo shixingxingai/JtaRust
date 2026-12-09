@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/screenshots/hero.png" alt="FramePin：Rust 实现的 Windows 截图 + 贴图工具" width="100%">
+  <img src="assets/screenshots/hero.png" alt="JtaRust：Rust 实现的 Windows 截图 + 贴图工具" width="100%">
 </p>
 
-<h1 align="center">FramePin</h1>
+<h1 align="center">JtaRust</h1>
 
 <p align="center">
   <strong>Windows 截图 + 贴图工具</strong>：<kbd>F1</kbd> 框选标注，<kbd>F3</kbd> 把图片钉在屏幕上。<br>
@@ -16,13 +16,13 @@
   <img src="https://img.shields.io/badge/network-none-brightgreen" alt="No network">
 </p>
 
-**FramePin** is a Rust-powered screenshot and pin-to-screen utility for Windows.
+**JtaRust** is a Rust-powered screenshot and pin-to-screen utility for Windows.
 Freeze the screen with `F1`, annotate, and copy; pin clipboard images with `F3`.
 No account, no telemetry, no network access. Portable build available.
 
-> 当前发布：**1.4.0**（2026-12-09）。规格书修订 v0.6，变更见 [CHANGELOG.md](CHANGELOG.md)。
+> 当前发布：**1.5.0**（2026-12-09）。规格书修订 v0.6，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 为什么是 FramePin
+## 为什么是 JtaRust
 
 - **一条链路完成**：冻结屏幕 → 框选 → 标注 → 复制 / 另存 / 贴图，不用来回切工具；
 - **9 种标注**：矩形、椭圆、箭头、直线、画笔、荧光笔、文字、序号、橡皮擦，支持撤销/重做与二次编辑；
@@ -33,8 +33,8 @@ No account, no telemetry, no network access. Portable build available.
 ## 下载与安装
 
 1. 打开仓库的 [Releases](../../releases/latest) 页面；
-2. 下载 `FramePin-<版本>-portable-x64.zip`；
-3. **解压到任意目录**，双击 `framepin.exe`；
+2. 下载 `JtaRust-<版本>-portable-x64.zip`；
+3. **解压到任意目录**，双击 `jta-rust.exe`；
 4. 程序没有主窗口，会常驻系统托盘。图标可能在 `^` 折叠区。
 
 > 当前 Release **未做代码签名**，SmartScreen 可能提示"未知发布者"。
@@ -101,13 +101,13 @@ No account, no telemetry, no network access. Portable build available.
 ```powershell
 # 开发运行
 cargo build
-cargo run -p framepin-app
+cargo run -p jta-rust-app
 
 # release 打包（建议 pwsh 7）
-.\tools\package.ps1 -Version 1.4.0 -NoSign -Targets x86_64-pc-windows-msvc
+.\tools\package.ps1 -Version 1.5.0 -NoSign -Targets x86_64-pc-windows-msvc
 ```
 
-产物在 `dist\`：`FramePin-x64.exe`、`FramePin-1.4.0-portable-x64.zip`、`SHA256SUMS.txt`。
+产物在 `dist\`：`JtaRust-x64.exe`、`JtaRust-1.5.0-portable-x64.zip`、`SHA256SUMS.txt`。
 
 提交前门禁：
 
@@ -115,8 +115,8 @@ cargo run -p framepin-app
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p framepin-xtask -- check-arch
-cargo run -p framepin-xtask -- check-privacy
+cargo run -p jta-rust-xtask -- check-arch
+cargo run -p jta-rust-xtask -- check-privacy
 ```
 
 > 本机没有 MSVC 链接器时，可临时 `rustup override set stable-x86_64-pc-windows-gnu`。
@@ -126,18 +126,18 @@ cargo run -p framepin-xtask -- check-privacy
 
 ```text
 crates/
-  framepin-core/       几何、标注图元、撤销、像素效果、导出（纯逻辑，可单测）
-  framepin-platform/   平台 trait：捕获、剪贴板、热键、托盘、单实例、窗口扩展
-  framepin-win/        Windows 实现（WGC/GDI、剪贴板、热键、托盘、单实例、窗口样式）
-  framepin-ui/         覆盖层 / 贴图 / 设置窗口（wgpu + egui）
-  framepin-app/        配置、日志、系统装配、状态与动作分发
-  framepin-xtask/      check-arch / check-privacy 等仓库检查
+  jta-rust-core/       几何、标注图元、撤销、像素效果、导出（纯逻辑，可单测）
+  jta-rust-platform/   平台 trait：捕获、剪贴板、热键、托盘、单实例、窗口扩展
+  jta-rust-win/        Windows 实现（WGC/GDI、剪贴板、热键、托盘、单实例、窗口样式）
+  jta-rust-ui/         覆盖层 / 贴图 / 设置窗口（wgpu + egui）
+  jta-rust-app/        配置、日志、系统装配、状态与动作分发
+  jta-rust-xtask/      check-arch / check-privacy 等仓库检查
 installer/             Inno Setup 6 安装包脚本
 tools/                 构建 / 签名 / 图标脚本
 ```
 
 技术栈：Rust 1.99.1（MSVC）、winit 0.30、wgpu 24、egui 0.31、Windows Graphics Capture /
-GDI、`windows-sys 0.52`。`framepin-core` 与 `framepin-ui` 不依赖平台 API，
+GDI、`windows-sys 0.52`。`jta-rust-core` 与 `jta-rust-ui` 不依赖平台 API，
 `check-arch` 会在 CI 里强制这条边界（规格书 §15）。
 
 ## 项目状态与已知限制
@@ -155,7 +155,7 @@ GDI、`windows-sys 0.52`。`framepin-core` 与 `framepin-ui` 不依赖平台 API
 - 使用 [Developer Certificate of Origin](https://developercertificate.org/)（DCO），
   不需要 CLA；提交请使用 `git commit -s` 签名；
 - 新增依赖须为 MIT / Apache-2.0 / BSD / ISC 等宽松许可，并说明用途；
-- 平台相关代码只能放在 `framepin-win`，通过 `framepin-platform` 的 trait 暴露；
+- 平台相关代码只能放在 `jta-rust-win`，通过 `jta-rust-platform` 的 trait 暴露；
 - 提交前跑通上面的全部门禁。
 
 具体流程见 [CONTRIBUTING.md](CONTRIBUTING.md)；参与即表示同意遵守
@@ -178,5 +178,5 @@ Bug 和建议请按 Issue 模板提交。安全问题请按 [SECURITY.md](SECURI
 
 ---
 
-如果 FramePin 对你有帮助，欢迎点一个 Star；问题和建议请提
+如果 JtaRust 对你有帮助，欢迎点一个 Star；问题和建议请提
 [Issue](../../issues)。

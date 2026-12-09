@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="FramePin：Windows 截图 + 贴图工具">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="JtaRust：Windows 截图 + 贴图工具">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0B1220"/>
@@ -33,7 +33,7 @@
     <circle cx="114" cy="98" r="8" fill="#2DD4BF" fill-opacity="0.9"/>
   </g>
 
-  <text x="168" y="118" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif" font-size="64" font-weight="700" fill="#F8FAFC">FramePin</text>
+  <text x="168" y="118" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif" font-size="64" font-weight="700" fill="#F8FAFC">JtaRust</text>
   <text x="80" y="182" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif" font-size="28" font-weight="600" fill="#CBD5E1">Windows 截图 + 贴图工具</text>
   <text x="80" y="222" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif" font-size="19" fill="#94A3B8">F1 框选标注 · Enter 复制 · F3 把图片钉在屏幕上</text>
 
@@ -83,7 +83,7 @@
     <circle cx="660" cy="130" r="5" fill="#FF5F57"/>
     <circle cx="678" cy="130" r="5" fill="#FEBC2E"/>
     <circle cx="696" cy="130" r="5" fill="#28C840"/>
-    <text x="1082" y="135" text-anchor="end" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="12" fill="#64748B">FramePin 覆盖层</text>
+    <text x="1082" y="135" text-anchor="end" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="12" fill="#64748B">JtaRust 覆盖层</text>
 
     <!-- 背景内容示意 -->
     <g fill="#334155" fill-opacity="0.55">

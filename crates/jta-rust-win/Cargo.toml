@@ -1,0 +1,20 @@
+[package]
+name = "jta-rust-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+jta-rust-platform.workspace = true
+jta-rust-core.workspace = true
+
+tracing.workspace = true
+raw-window-handle.workspace = true
+windows-sys.workspace = true
+# WGC 走 WinRT，必须用 `windows`；Win32 部分（GDI/剪贴板/显示器）仍在 windows-sys 上，
+# 两套绑定的取舍见根 Cargo.toml 与规格书 §7.1。
+windows.workspace = true
+png.workspace = true
