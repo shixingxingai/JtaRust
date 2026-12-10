@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 # MSRV 只声明我们真正验证过的版本（= rust-toolchain.toml 的 channel）。
 # 没有 CI 覆盖的更低版本不写进这里，否则是虚假承诺。
@@ -19,10 +19,10 @@ license = "MIT OR Apache-2.0"
 authors = ["JtaRust contributors"]
 
 [workspace.dependencies]
-jta-rust-core = { version = "1.5.0", path = "crates/jta-rust-core" }
-jta-rust-platform = { version = "1.5.0", path = "crates/jta-rust-platform" }
-jta-rust-win = { version = "1.5.0", path = "crates/jta-rust-win" }
-jta-rust-ui = { version = "1.5.0", path = "crates/jta-rust-ui" }
+jta-rust-core = { version = "1.5.1", path = "crates/jta-rust-core" }
+jta-rust-platform = { version = "1.5.1", path = "crates/jta-rust-platform" }
+jta-rust-win = { version = "1.5.1", path = "crates/jta-rust-win" }
+jta-rust-ui = { version = "1.5.1", path = "crates/jta-rust-ui" }
 
 anyhow = "1"
 thiserror = "2"

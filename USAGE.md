@@ -53,7 +53,7 @@ cargo run -p jta-rust-app
 release 打包（建议使用 PowerShell 7，即 `pwsh`）：
 
 ```powershell
-.\tools\package.ps1 -Version 1.5.0 -NoSign -Targets x86_64-pc-windows-msvc
+.\tools\package.ps1 -Version 1.5.1 -NoSign -Targets x86_64-pc-windows-msvc
 ```
 
 产物在 `dist\`：`JtaRust-x64.exe`、`JtaRust-<版本>-portable-x64.zip`、`SHA256SUMS.txt`。

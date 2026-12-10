@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-10
+
 ### 修复
 
 - **截图/贴图闪烁**：不再把 `RedrawRequested` 转发给 egui-winit，消除「渲染中再次请求重绘」
@@ -186,7 +188,8 @@
 - 系统集成：托盘、6 个全局热键、单实例、开机自启、设置窗口、命令行；
 - 工程保障：CI 门禁、架构边界检查、隐私检查、release 打包脚本。
 
-[Unreleased]: ../../compare/v1.5.0...HEAD
+[Unreleased]: ../../compare/v1.5.1...HEAD
+[1.5.1]: ../../releases/tag/v1.5.1
 [1.5.0]: ../../releases/tag/v1.5.0
 [1.4.0]: ../../releases/tag/v1.4.0
 [1.3.0]: ../../releases/tag/v1.3.0
