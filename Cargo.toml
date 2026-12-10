@@ -41,7 +41,7 @@ winit = "0.30"
 
 # 覆盖层渲染：wgpu + egui（§8.5）。egui 负责文字/工具栏，冻结帧作为纹理铺满。
 # 版本必须配套：egui-wgpu 0.31 ↔ wgpu 24，egui-winit 0.31 ↔ winit 0.30。
-wgpu = "24"
+wgpu = "31"
 egui = "0.31"
 egui-wgpu = "0.31"
 egui-winit = { version = "0.31", default-features = false }
