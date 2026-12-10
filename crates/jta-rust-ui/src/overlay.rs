@@ -383,6 +383,7 @@ impl Overlay {
             active: false,
             // 首帧 present 之前保持窗口隐藏，避免合成器展示未初始化的 surface。
             pending_show: false,
+            held: false,
             cursor: (0, 0),
             selection: preselect,
             hover_window: None,
@@ -463,6 +464,8 @@ pub(crate) struct Overlay {
     active: bool,
     /// 等待首帧 present 后再 `set_visible(true)`（消除 F1 打开瞬间的白闪/黑闪）。
     pending_show: bool,
+    /// 「贴图」路径交接期间保持最后一帧可见，但不再接收输入/重绘。
+    held: bool,
     cursor: (i32, i32),
     selection: Option<PhysicalRect>,
     /// 光标下窗口（FrameSpace），CAP-05 悬停高亮。
@@ -523,21 +526,30 @@ impl Overlay {
         self.active
     }
 
+    /// 「贴图」提交后保持最后一帧可见，等新贴图首帧上屏后再隐藏。
+    pub(crate) fn hold_for_pin(&mut self) {
+        self.held = true;
+    }
+
     /// 首帧先渲染到隐藏窗口，成功 present 后再显示。
     ///
     /// 覆盖层是一整块置顶窗口；如果在首帧之前就映射，DWM 会先合成一次
     /// 尚未初始化的 surface（白屏/黑屏），用户按下 F1 时会看到闪屏。
     fn present_first_frame_and_show(&mut self, window: &Arc<Window>) {
         self.pending_show = true;
-        self.render();
-        if self.pending_show {
-            // 首帧取 surface 失败（窗口尺寸尚未生效等）时兜底：先显示，
-            // 再靠常规 RedrawRequested 重试，绝不能把窗口永久留在隐藏状态。
-            self.pending_show = false;
-            window.set_visible(true);
-            window.focus_window();
-            window.request_redraw();
+        // 首帧取 surface 失败（窗口尺寸尚未生效等）时先在隐藏状态重试，
+        // 尽量不让 DWM 合成到未初始化的 surface。
+        for _ in 0..3 {
+            self.render();
+            if !self.pending_show {
+                return;
+            }
         }
+        // 仍失败才兜底显示，并靠后续 RedrawRequested 重试，避免永久隐藏。
+        self.pending_show = false;
+        window.set_visible(true);
+        window.focus_window();
+        window.request_redraw();
     }
 
     fn open_inner(&mut self, event_loop: &ActiveEventLoop, visible: bool) -> Result<()> {
@@ -637,6 +649,7 @@ impl Overlay {
         self.magnifier_cursor = None;
         self.opened = std::time::Instant::now();
         self.first_frame_logged = false;
+        self.held = false;
         if self.options.font.is_some() && !self.fonts_installed {
             self.install_fonts();
             self.fonts_installed = true;
@@ -660,6 +673,7 @@ impl Overlay {
     /// 一次截图结束后释放冻结帧/纹理，但保留窗口与管线给下一次热键（§8.3）。
     pub(crate) fn deactivate(&mut self) {
         self.pending_show = false;
+        self.held = false;
         if let Some(window) = self.window.as_ref() {
             window.set_visible(false);
             let _ = window.request_inner_size(PhysicalSize::new(1, 1));
@@ -691,6 +705,10 @@ impl Overlay {
 
     /// 处理一个窗口事件；返回 `true` 表示本次截图已有结局（`outcome` 非空）。
     pub(crate) fn handle_event(&mut self, event: WindowEvent) -> bool {
+        // 贴图交接期间只保留画面，不再处理输入，避免覆盖层状态被二次修改。
+        if self.held {
+            return false;
+        }
         // egui 先吃事件：点在工具栏上时不能再当成「拉选区」。
         let consumed = self.forward_to_egui(&event);
         if matches!(event, WindowEvent::MouseInput { .. }) {
@@ -1289,6 +1307,9 @@ impl Overlay {
         if self.outcome.is_some() {
             return true;
         }
+        if self.held {
+            return false;
+        }
         // 只在 egui 真的要下一帧时重绘（悬停动画等），别把覆盖层做成 60fps 常亮。
         if self.egui.has_requested_repaint()
             && let Some(window) = self.window.as_ref()
@@ -1531,11 +1552,39 @@ impl Overlay {
     }
 
     fn resize(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        // 活跃期间只接受与当前冻结帧一致的尺寸。`deactivate` 发出的 1×1
+        // 可能在新一轮截图激活之后才到达，不能让它把 surface 覆盖成 1×1。
+        if self.active && (width, height) != (self.frame.width.max(1), self.frame.height.max(1)) {
+            tracing::debug!(width, height, "忽略迟到的覆盖层尺寸事件");
+            return;
+        }
         if let (Some(config), Some(surface), Some(device)) = (
             self.config.as_mut(),
             self.surface.as_ref(),
             self.device.as_ref(),
         ) {
+            if config.width == width && config.height == height {
+                return;
+            }
+            config.width = width;
+            config.height = height;
+            surface.configure(device, config);
+        }
+    }
+
+    fn ensure_surface_size(&mut self) {
+        let width = self.frame.width.max(1);
+        let height = self.frame.height.max(1);
+        if let (Some(config), Some(surface), Some(device)) = (
+            self.config.as_mut(),
+            self.surface.as_ref(),
+            self.device.as_ref(),
+        ) {
+            if config.width == width && config.height == height {
+                return;
+            }
             config.width = width;
             config.height = height;
             surface.configure(device, config);
@@ -1544,6 +1593,11 @@ impl Overlay {
 
     /// 把事件先给 egui；返回 `true` 表示被消费（点在工具栏 / 输入框上）。
     fn forward_to_egui(&mut self, event: &WindowEvent) -> bool {
+        // `RedrawRequested` 不能再喂给 egui：否则会在 RedrawRequested 内
+        // 再次 request_redraw，形成永久重绘循环。
+        if matches!(event, WindowEvent::RedrawRequested) {
+            return false;
+        }
         // 文字编辑由覆盖层自己维护缓冲，没有 egui TextEdit；如果仍把 IME
         // 事件交给 egui-winit，它会在没有文本框时把 IME 关掉。
         if self.text_editor.is_some() && matches!(event, WindowEvent::Ime(_)) {
@@ -1845,6 +1899,9 @@ impl Overlay {
         if let Some(state) = self.egui_state.as_mut() {
             state.handle_platform_output(window.as_ref(), output.platform_output);
         }
+        // 取 surface 前把交换链对账到当前冻结帧尺寸，避免迟到的 Resized
+        // 把 surface 留在 1×1 / 旧尺寸上。
+        self.ensure_surface_size();
 
         let (Some(surface), Some(device), Some(queue), Some(renderer)) = (
             self.surface.as_ref(),
@@ -1885,11 +1942,12 @@ impl Overlay {
                 if self.surface_lost >= 3 {
                     // 连续失败通常意味着设备丢失；下一帧重建 GPU（§6.3）。
                     self.rebuild_pending = true;
-                    if let Some(window) = self.window.as_ref() {
-                        window.request_redraw();
-                    }
                 } else if let Some(config) = self.config.as_ref() {
                     surface.configure(device, config);
+                }
+                // configure 之后必须再出一帧，否则会停在空白/旧帧。
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
                 }
                 return;
             }

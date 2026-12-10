@@ -12,7 +12,7 @@
 //! CLI 仍可走各模块自带的 `run()`：那是独立进程，只有一个循环。
 
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -31,12 +31,17 @@ use crate::settings::{SettingsApp, SettingsOptions};
 /// 取值兼顾「连续截图仍复用」与「长时间挂机不占显存/私有内存」。
 const IDLE_RELEASE: Duration = Duration::from_secs(60);
 
+/// 「贴图」交接的最长等待：超时仍未见贴图首帧就恢复覆盖层隐藏，避免卡死。
+const OVERLAY_PIN_HANDOFF_TIMEOUT: Duration = Duration::from_millis(800);
+
 /// 从任意线程投递给 UI 主线程的命令。
 pub enum UiCommand {
     Overlay(Box<OverlayJob>),
     Pins(PinJob),
     Settings(Box<SettingsJob>),
     LongCapture(Box<LongCaptureJob>),
+    /// 截图「贴图」路径：新贴图首帧已经上屏，可以隐藏覆盖层了。
+    PinPresented,
     Quit,
 }
 
@@ -88,6 +93,8 @@ pub struct Hub {
     long_capture: Option<LongCaptureApp>,
     /// 所有视图都空闲的起始时间；用于延迟回收 GPU 与隐藏窗口。
     idle_since: Option<Instant>,
+    /// 「贴图」提交后覆盖层保持可见的截止时间；贴图首帧上屏或超时后释放。
+    overlay_hold_until: Option<Instant>,
 }
 
 impl Hub {
@@ -137,11 +144,28 @@ impl Hub {
         };
         let outcome = overlay.take_outcome();
         info!(?outcome, "覆盖层结束");
+        // 「贴图」路径先保留冻结帧可见：等新贴图首帧上屏后再隐藏，
+        // 否则覆盖层消失与贴图出现之间会露出实时桌面，形成一次闪屏。
+        let hold_for_pin = matches!(&outcome, Outcome::Pin(_));
         if let Some(reply) = self.overlay_reply.take() {
             let _ = reply.send(Ok(outcome));
         }
-        // 释放冻结帧/纹理，但保留窗口与 GPU 管线给下一次热键（§9.1）。
-        overlay.deactivate();
+        if hold_for_pin {
+            overlay.hold_for_pin();
+            self.overlay_hold_until = Some(Instant::now() + OVERLAY_PIN_HANDOFF_TIMEOUT);
+            info!("等待贴图首帧上屏后再关闭覆盖层");
+            return;
+        }
+        self.release_overlay();
+    }
+
+    /// 释放覆盖层窗口（隐藏并缩到 1×1），并短暂屏蔽 Esc 穿透。
+    fn release_overlay(&mut self) {
+        self.overlay_hold_until = None;
+        if let Some(overlay) = self.overlay.as_mut() {
+            // 释放冻结帧/纹理，但保留窗口与 GPU 管线给下一次热键（§9.1）。
+            overlay.deactivate();
+        }
         // 覆盖层关闭会改变前台窗口；同一个 Esc 可能被再次投递到贴图窗口。
         if let Some(pins) = self.pins.as_mut() {
             pins.suppress_escape_for(std::time::Duration::from_millis(250));
@@ -154,6 +178,11 @@ impl Hub {
         }
         if let Some(pins) = self.pins.as_mut() {
             let count = job.images.len();
+            if self.overlay_hold_until.is_some() {
+                pins.set_first_present_callback(Arc::new(|| {
+                    let _ = dispatch(UiCommand::PinPresented);
+                }));
+            }
             pins.add(event_loop, job.images);
             if pins.is_empty() {
                 warn!(count, "贴图窗口创建后立即为空");
@@ -217,6 +246,12 @@ impl ApplicationHandler<UiCommand> for Hub {
             UiCommand::Pins(job) => self.open_pins(event_loop, job),
             UiCommand::Settings(job) => self.open_settings(event_loop, *job),
             UiCommand::LongCapture(job) => self.open_long_capture(event_loop, *job),
+            UiCommand::PinPresented => {
+                if self.overlay_hold_until.is_some() {
+                    info!("贴图首帧已上屏，关闭覆盖层");
+                    self.release_overlay();
+                }
+            }
             UiCommand::Quit => {
                 // 覆盖层还开着时先给它一个取消结局，避免抓屏线程永远等下去。
                 self.finish_overlay();
@@ -330,6 +365,15 @@ impl ApplicationHandler<UiCommand> for Hub {
         {
             let wake = Instant::now() + Duration::from_millis(100);
             next_wake = Some(next_wake.map_or(wake, |current| current.min(wake)));
+        }
+        // 「贴图」交接超时：贴图创建失败/首帧迟迟不上屏时，不能让覆盖层一直挂着。
+        if let Some(deadline) = self.overlay_hold_until {
+            if Instant::now() >= deadline {
+                warn!("等待贴图首帧超时，恢复隐藏覆盖层");
+                self.release_overlay();
+            } else {
+                next_wake = Some(next_wake.map_or(deadline, |current| current.min(deadline)));
+            }
         }
 
         // 空闲回收：没有任何视图在用 GPU 时，延迟释放隐藏覆盖层与共享设备，

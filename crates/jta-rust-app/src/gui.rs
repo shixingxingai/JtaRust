@@ -789,12 +789,15 @@ fn spawn_capture(repeat: bool) {
 }
 
 fn capture_flow(repeat: bool) -> Result<()> {
-    // 抓取前先 cloak 贴图；守卫在函数返回（含错误路径）时恢复。
-    let _cloak = CaptureCloak::begin();
     jta_rust_ui::overlay::prewarm_gpu();
     let config = config();
     let backend = backend();
-    let frame = capture_once(&backend)?;
+    // cloak 只覆盖实际抓屏：不要让它跨越整个覆盖层交互，
+    // 否则旧版 Win10 的 ShowWindow 兜底会让贴图整段会话都处于隐藏状态。
+    let frame = {
+        let _cloak = CaptureCloak::begin();
+        capture_once(&backend)?
+    };
     let font = jta_rust_win::system_cjk_font();
     let mut options = jta_rust_ui::overlay::OverlayOptions {
         font,

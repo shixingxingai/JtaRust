@@ -293,7 +293,11 @@ impl LongCaptureApp {
     }
 
     pub(crate) fn handle_event(&mut self, event: WindowEvent) -> bool {
-        if let (Some(state), Some(window)) = (self.egui_state.as_mut(), self.window.as_ref()) {
+        // 不把 `RedrawRequested` 喂给 egui：它固定返回 repaint，会在
+        // RedrawRequested 内再次 request_redraw，形成永久重绘循环。
+        if !matches!(event, WindowEvent::RedrawRequested)
+            && let (Some(state), Some(window)) = (self.egui_state.as_mut(), self.window.as_ref())
+        {
             let response = state.on_window_event(window.as_ref(), &event);
             if response.repaint {
                 window.request_redraw();

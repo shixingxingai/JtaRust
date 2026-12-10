@@ -139,7 +139,11 @@ impl SettingsApp {
     pub(crate) fn handle_event(&mut self, event: WindowEvent) -> bool {
         // 设置窗口此前只处理 Resized/Redraw，没有把鼠标键盘事件交给 egui，
         // 结果窗口能画出来却完全点不动。这里统一转发并让 egui 请求重绘。
-        if let (Some(state), Some(window)) = (self.egui_state.as_mut(), self.window.as_ref()) {
+        // `RedrawRequested` 除外：egui-winit 对它固定返回 repaint，转发会在
+        // RedrawRequested 内再次 request_redraw，形成永久重绘循环。
+        if !matches!(event, WindowEvent::RedrawRequested)
+            && let (Some(state), Some(window)) = (self.egui_state.as_mut(), self.window.as_ref())
+        {
             let response = state.on_window_event(window.as_ref(), &event);
             if response.repaint {
                 window.request_redraw();

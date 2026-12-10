@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **截图/贴图闪烁**：不再把 `RedrawRequested` 转发给 egui-winit，消除「渲染中再次请求重绘」
+  的自持循环；贴图窗口改为隐藏创建、首帧 present 后再显示；
+- **截图到贴图交接**：覆盖层保持最后一帧，等新贴图首帧上屏后再隐藏，避免中间露出实时桌面；
+- **贴图缩放/旋转**：尺寸变化统一在渲染前只 configure 一次交换链，避免重复 `ResizeBuffers`；
+- **指针移动**：静态贴图不再随每次 `CursorMoved` 整窗重绘，仅悬停工具条可见时更新；
+- **Win10 抓屏 cloak**：抓屏排除只覆盖实际抓取阶段，不再让贴图在整个截图会话期间隐藏。
+
 ### 文档
 
 - 按 `assets/screenshots/hero.svg` 重新渲染 `assets/screenshots/hero.png`（1200×630），

@@ -264,6 +264,11 @@ pub(crate) struct PinApp {
     /// 覆盖层刚关闭时，Windows 可能把同一个 Esc 再投给新获得焦点的贴图窗口；
     /// 在这段时间内忽略 Esc，避免「取消截图顺手关掉一张贴图」。
     esc_blocked_until: Instant,
+    /// 新贴图首帧真正上屏后的回调（截图「贴图」路径用于让覆盖层再隐藏）。
+    first_present: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 只对这批新增贴图中的第一张触发回调，避免已有贴图的重绘误触发。
+    first_present_key: Option<u64>,
+    first_present_sent: bool,
 }
 
 impl PinApp {
@@ -278,7 +283,17 @@ impl PinApp {
             last_raised: None,
             next_key: 1,
             esc_blocked_until: Instant::now(),
+            first_present: None,
+            first_present_key: None,
+            first_present_sent: false,
         }
+    }
+
+    /// 下一批贴图首帧上屏后通知调用方；只在本次追加的贴图里触发一次。
+    pub(crate) fn set_first_present_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+        self.first_present = Some(callback);
+        self.first_present_key = Some(self.next_key);
+        self.first_present_sent = false;
     }
 
     /// 覆盖层关闭后调用：短暂屏蔽 Esc，避免同一个按键穿透到贴图窗口。
@@ -365,6 +380,8 @@ impl PinApp {
                 .with_resizable(false)
                 .with_transparent(true)
                 .with_window_level(WindowLevel::AlwaysOnTop)
+                // 先隐藏创建：首帧 present 完成后再显示，避免 DWM 合成未初始化 surface。
+                .with_visible(false)
                 .with_position(PhysicalPosition::new(x, y))
                 .with_inner_size(PhysicalSize::new(width, height));
             let Ok(window) = event_loop.create_window(attributes) else {
@@ -380,13 +397,14 @@ impl PinApp {
             {
                 match host.attach(key, pixels, handle.as_raw()) {
                     Ok(()) => {
-                        host.set_always_on_top(key, true);
+                        // 置顶属性已由 `WindowLevel::AlwaysOnTop` 在创建时写入，
+                        // 这里不再重复 SetWindowPos(HWND_TOPMOST)，避免额外 z 序重组。
                         // 贴图默认不进任务栏/Alt-Tab、不抢焦点（PIN-03），样式位由平台层写。
                     }
                     Err(err) => tracing::debug!(%err, "贴图窗口句柄绑定失败"),
                 }
             }
-            let pin = match Pin::new(
+            let mut pin = match Pin::new(
                 key,
                 window.clone(),
                 item.image,
@@ -404,7 +422,17 @@ impl PinApp {
                     continue;
                 }
             };
-            window.request_redraw();
+            // 隐藏窗口内先完成首帧 present；失败时在隐藏状态重试一次再兜底显示。
+            pin.pending_show = true;
+            pin.render();
+            if pin.pending_show {
+                pin.render();
+            }
+            if pin.pending_show {
+                pin.pending_show = false;
+                pin.window.set_visible(true);
+                pin.window.request_redraw();
+            }
             let id = window.id();
             self.by_window.insert(id, self.pins.len());
             self.keys.insert(id, key);
@@ -430,6 +458,15 @@ impl PinApp {
             }
             WindowEvent::RedrawRequested => {
                 self.pins[index].render();
+                // 首帧真正 present 之后再通知调用方，避免覆盖层先隐藏造成桌面空档。
+                // 只认这批新增贴图的第一张，已有贴图的重绘不能提前触发交接。
+                let is_new_pin = self.first_present_key == self.keys.get(&window_id).copied();
+                if !self.first_present_sent && is_new_pin && self.pins[index].presented_once {
+                    self.first_present_sent = true;
+                    if let Some(callback) = self.first_present.take() {
+                        callback();
+                    }
+                }
                 if self.pins[index].close_requested {
                     self.pins[index].flush_persist(true);
                     self.remove(window_id);
@@ -732,6 +769,10 @@ struct Pin {
     /// 连续 surface 失败次数；3 次后重建设备（§6.3）。
     surface_lost: u32,
     rebuild_pending: bool,
+    /// 首帧 present 前保持隐藏，present 完成后再显示（消除贴图创建白闪/黑闪）。
+    pending_show: bool,
+    /// 是否至少成功 present 过一帧。
+    presented_once: bool,
     host: Option<Arc<dyn PinWindowHost>>,
     copy: Option<ImageSink>,
     save: Option<ImageSink>,
@@ -863,6 +904,8 @@ impl Pin {
             texture_nearest: placement.scale > 1.0,
             surface_lost: 0,
             rebuild_pending: false,
+            pending_show: false,
+            presented_once: false,
             host: options.host.clone(),
             copy: options.copy.clone(),
             save: options.save.clone(),
@@ -912,7 +955,8 @@ impl Pin {
         }
     }
 
-    /// 按图片区域左上角定位窗口，并把 surface 配到新尺寸。
+    /// 按图片区域左上角定位窗口。surface 尺寸只在这里记录，
+    /// 真正 configure 统一放在渲染前，保证一次尺寸变化只重建一次交换链。
     fn place_image(&mut self, image_x: i32, image_y: i32) {
         let (image_w, image_h) = self.image_size();
         let width = image_w + (SHADOW_MARGIN * 2) as u32;
@@ -924,9 +968,6 @@ impl Pin {
             .window
             .request_inner_size(PhysicalSize::new(width, height));
         self.rect = PhysicalRect::new(x, y, width, height);
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
     }
 
     fn resize_around_cursor(&mut self, old_scale: f32) {
@@ -965,14 +1006,38 @@ impl Pin {
     fn resize(&mut self, width: u32, height: u32) {
         self.rect.width = width;
         self.rect.height = height;
+        // 不在这里 configure：统一放到 render_inner 里，保证 configure 与
+        // 下一次 present 在同一帧完成，中间不留下无有效画面的可见窗口。
+        self.window.request_redraw();
+    }
+
+    /// 尺寸变化时只重建一次交换链；尺寸未变时完全跳过 configure。
+    fn ensure_surface_size(&mut self) {
+        let width = self.rect.width.max(1);
+        let height = self.rect.height.max(1);
+        if self.config.width == width && self.config.height == height {
+            return;
+        }
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
     }
 
     fn forward_to_egui(&mut self, event: &WindowEvent) -> bool {
+        // `RedrawRequested` 不能再喂给 egui：egui-winit 对它固定返回
+        // `repaint = true`，会让 `request_redraw` 在 RedrawRequested 内部
+        // 再次触发，形成永久重绘循环。
+        if matches!(event, WindowEvent::RedrawRequested) {
+            return false;
+        }
         let response = self.egui_state.on_window_event(self.window.as_ref(), event);
-        if response.repaint {
+        // 静态图片不因指针移动而重绘；只有悬停工具条可见时才需要跟踪按钮 hover。
+        let wants_repaint = response.repaint
+            && match event {
+                WindowEvent::CursorMoved { .. } => self.hover && !self.click_through,
+                _ => true,
+            };
+        if wants_repaint {
             self.window.request_redraw();
         }
         response.consumed
@@ -1090,6 +1155,9 @@ impl Pin {
         let output = ctx.run(raw_input, |ctx| self.paint(ctx));
         self.egui_state
             .handle_platform_output(self.window.as_ref(), output.platform_output);
+        // paint 里的旋转可能改变窗口尺寸；在取 surface 前统一对账一次，
+        // 保证一次尺寸变化只 configure 一次，且 configure 后立即渲染并 present。
+        self.ensure_surface_size();
         let pixels_per_point = output.pixels_per_point;
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.rect.width, self.rect.height],
@@ -1119,10 +1187,11 @@ impl Pin {
                 self.surface_lost = self.surface_lost.saturating_add(1);
                 if self.surface_lost >= 3 {
                     self.rebuild_pending = true;
-                    self.window.request_redraw();
                 } else {
                     self.surface.configure(&self.device, &self.config);
                 }
+                // configure 之后必须再出一帧，否则可见窗口会停在空白/旧帧。
+                self.window.request_redraw();
                 return;
             }
             Err(err) => {
@@ -1152,6 +1221,13 @@ impl Pin {
         }
         self.queue.submit(Some(encoder.finish()));
         frame.present();
+        self.presented_once = true;
+        // 首帧已经完整上屏，此时再映射窗口，DWM 不会合成到未初始化的 surface。
+        if self.pending_show {
+            self.pending_show = false;
+            self.window.set_visible(true);
+            self.window.request_redraw();
+        }
     }
 
     /// 放大到 100% 以上用最近邻，缩小用线性；只在跨过阈值时重建纹理。
