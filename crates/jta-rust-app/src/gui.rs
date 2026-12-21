@@ -4,7 +4,7 @@
 //! 这里只做「配置 → 逻辑键组合 → 动作」的映射，以及跨线程的状态簿记。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -339,12 +339,21 @@ pub fn toggle_pins() -> bool {
     *hidden
 }
 
-/// 抓屏前把贴图从合成器里摘掉（§5.1 / §9.1）：cloak 不产生隐藏/恢复的闪烁，
-/// WGC 也不会把贴图拍进冻结帧。Drop 时按用户当前的「隐藏贴图」状态恢复。
-struct CaptureCloak;
+/// 抓屏前把贴图从合成器里摘掉（§5.1 / §9.1）：WGC/GDI 不会把贴图拍进冻结帧。
+///
+/// 支持 `WDA_EXCLUDEFROMCAPTURE` 的系统只设抓屏排除，窗口仍可见；旧 Win10 会回退
+/// `ShowWindow` 隐藏。为免贴图在用户眼前「消失再弹出」，覆盖层路径把恢复推迟到
+/// 覆盖层首帧已上屏之后（由 `AppOverlayHost::after_show` 在覆盖层下面恢复）；
+/// 抓屏失败/覆盖层没打开时由 Drop 兜底恢复，绝不让贴图一直藏着。
+struct CaptureCloak {
+    defer_until_covered: bool,
+}
+
+/// 覆盖层路径下贴图的抓屏隐藏是否还在等覆盖层上屏后恢复。
+static PINS_AWAITING_REVEAL: AtomicBool = AtomicBool::new(false);
 
 impl CaptureCloak {
-    fn begin() -> Self {
+    fn hide_pins() {
         for entry in pin_windows()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -352,12 +361,9 @@ impl CaptureCloak {
         {
             entry.window.set_capture_hidden(true);
         }
-        Self
     }
-}
 
-impl Drop for CaptureCloak {
-    fn drop(&mut self) {
+    fn reveal_pins() {
         // 只撤掉「抓屏排除」，用户自己隐藏的贴图仍保持隐藏。
         for entry in pin_windows()
             .lock()
@@ -367,6 +373,46 @@ impl Drop for CaptureCloak {
             entry.window.set_capture_hidden(false);
         }
     }
+
+    /// 一次性抓取（全屏复制）：抓完立刻恢复。
+    fn begin() -> Self {
+        Self::hide_pins();
+        Self {
+            defer_until_covered: false,
+        }
+    }
+
+    /// 进覆盖层的截图：贴图恢复推迟到覆盖层首帧上屏后。
+    fn begin_covered() -> Self {
+        Self::hide_pins();
+        PINS_AWAITING_REVEAL.store(true, Ordering::Release);
+        Self {
+            defer_until_covered: true,
+        }
+    }
+}
+
+impl Drop for CaptureCloak {
+    fn drop(&mut self) {
+        if self.defer_until_covered {
+            // 正常显示过覆盖层时 after_show 已恢复并清掉标记；这里只在
+            // 抓屏/开窗失败时兜底，避免贴图永久隐藏。
+            if PINS_AWAITING_REVEAL.swap(false, Ordering::AcqRel) {
+                Self::reveal_pins();
+            }
+        } else {
+            Self::reveal_pins();
+        }
+    }
+}
+
+/// 覆盖层首帧已上屏：把抓屏前藏起来的贴图在覆盖层下面恢复；返回是否做了恢复。
+fn reveal_capture_hidden_pins() -> bool {
+    if !PINS_AWAITING_REVEAL.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    CaptureCloak::reveal_pins();
+    true
 }
 
 /// 覆盖层窗口的平台钩子：句柄绑定 + IME 候选框定位（ANN-03）。
@@ -397,6 +443,30 @@ impl OverlayWindowHost for AppOverlayHost {
             tracing::trace!(x, y, "IME 候选框定位");
             window.set_ime_position(x, y);
         }
+    }
+
+    fn after_show(&self) {
+        // winit 显示窗口时会重写 GWL_EXSTYLE：补回 TOOLWINDOW，避免任务栏按钮闪现。
+        if let Ok(guard) = self.window.lock()
+            && let Some(window) = guard.as_ref()
+        {
+            window.reapply_after_show(false);
+            // 旧 Win10 抓屏前被 ShowWindow 隐藏的贴图：此刻在覆盖层下面恢复
+            // （用户看不到弹出），再把覆盖层提到置顶层最上面，保证贴图不盖画面。
+            if reveal_capture_hidden_pins() {
+                window.raise();
+            }
+        }
+    }
+
+    fn set_bounds(&self, x: i32, y: i32, width: u32, height: u32) -> bool {
+        if let Ok(guard) = self.window.lock()
+            && let Some(window) = guard.as_ref()
+        {
+            window.set_bounds(x, y, width, height);
+            return true;
+        }
+        false
     }
 }
 
@@ -506,6 +576,27 @@ impl PinWindowHost for AppPinHost {
         {
             PIN_PIXELS.fetch_sub(entry.pixels, Ordering::Relaxed);
         }
+    }
+
+    fn after_show(&self, key: u64) {
+        // winit 显示窗口时会重写 GWL_EXSTYLE（带回 WS_EX_APPWINDOW）：
+        // 补回 TOOLWINDOW + NOACTIVATE（PIN-03），并清掉任务栏按钮。
+        if let Ok(guard) = pin_windows().lock()
+            && let Some(entry) = guard.get(&key)
+        {
+            entry.window.reapply_after_show(true);
+        }
+    }
+
+    fn set_bounds(&self, key: u64, x: i32, y: i32, width: u32, height: u32) -> bool {
+        // 单次 SetWindowPos 原子移动+改尺寸，缩放/旋转不留中间帧。
+        if let Ok(guard) = pin_windows().lock()
+            && let Some(entry) = guard.get(&key)
+        {
+            entry.window.set_bounds(x, y, width, height);
+            return true;
+        }
+        false
     }
 }
 
@@ -792,12 +883,10 @@ fn capture_flow(repeat: bool) -> Result<()> {
     jta_rust_ui::overlay::prewarm_gpu();
     let config = config();
     let backend = backend();
-    // cloak 只覆盖实际抓屏：不要让它跨越整个覆盖层交互，
-    // 否则旧版 Win10 的 ShowWindow 兜底会让贴图整段会话都处于隐藏状态。
-    let frame = {
-        let _cloak = CaptureCloak::begin();
-        capture_once(&backend)?
-    };
+    // 抓屏期间贴图不进冻结帧；旧 Win10 的 ShowWindow 回退隐藏保持到覆盖层首帧
+    // 上屏后，由 AppOverlayHost::after_show 在覆盖层下面恢复（Drop 兜底失败路径）。
+    let _cloak = CaptureCloak::begin_covered();
+    let frame = capture_once(&backend)?;
     let font = jta_rust_win::system_cjk_font();
     let mut options = jta_rust_ui::overlay::OverlayOptions {
         font,

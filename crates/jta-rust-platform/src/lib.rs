@@ -431,6 +431,11 @@ pub trait WindowExt: Send + Sync {
     fn set_no_activate(&self, on: bool);
     /// 提升到置顶层最上面，但不激活（PIN-11）。
     fn raise(&self);
+    /// 单次 `SetWindowPos` 同时设置位置与尺寸（物理像素，无边框窗口外框即客户区）。
+    ///
+    /// 缩放/旋转贴图时若先 move 再 resize，Windows 会合成出「新位置旧尺寸」的
+    /// 中间帧（旧图被拉伸/露透明）；DPI 切换后也需要它把窗口一次性拉回目标矩形。
+    fn set_bounds(&self, x: i32, y: i32, width: u32, height: u32);
     /// 用户在托盘里隐藏/显示贴图（真的从屏幕消失）。
     fn set_cloaked(&self, on: bool);
     /// 只对抓屏隐藏：窗口仍显示在屏幕上，但不进 WGC/GDI 的冻结帧（§5.1）。

@@ -47,6 +47,15 @@ pub trait OverlayWindowHost: Send + Sync {
     fn attach(&self, handle: raw_window_handle::RawWindowHandle)
     -> std::result::Result<(), String>;
     fn set_ime_position(&self, x: i32, y: i32);
+    /// 窗口显示后回调：winit 的 `set_visible(true)` 会用自身缓存的 flags 重写
+    /// `GWL_EXSTYLE`，把平台层写过的 `WS_EX_TOOLWINDOW` 冲掉（还带回
+    /// `WS_EX_APPWINDOW`），表现为每次打开覆盖层任务栏按钮闪一下。平台层在这里
+    /// 只写回样式位（不触发整窗重绘）。
+    fn after_show(&self) {}
+    /// 单次 `SetWindowPos` 同时设置位置与尺寸；返回 `false` 时调用方回退 winit API。
+    fn set_bounds(&self, _x: i32, _y: i32, _width: u32, _height: u32) -> bool {
+        false
+    }
 }
 
 /// 覆盖层可配置项。字体为空时用英文标签，不让中文变豆腐块。
@@ -547,9 +556,18 @@ impl Overlay {
         }
         // 仍失败才兜底显示，并靠后续 RedrawRequested 重试，避免永久隐藏。
         self.pending_show = false;
-        window.set_visible(true);
-        window.focus_window();
+        self.show_mapped(window);
         window.request_redraw();
+    }
+
+    /// 映射已 present 首帧的窗口：显示后立刻补回被 winit 冲掉的扩展样式，
+    /// 再争取键盘焦点（覆盖层需要焦点才能收 Esc/Enter 与工具键）。
+    fn show_mapped(&self, window: &Arc<Window>) {
+        window.set_visible(true);
+        if let Some(host) = self.options.host.as_ref() {
+            host.after_show();
+        }
+        window.focus_window();
     }
 
     fn open_inner(&mut self, event_loop: &ActiveEventLoop, visible: bool) -> Result<()> {
@@ -722,8 +740,37 @@ impl Overlay {
 
         match event {
             WindowEvent::CloseRequested => self.finish(Outcome::Cancelled),
-            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+            WindowEvent::Resized(raw_size) if raw_size.width > 0 && raw_size.height > 0 => {
+                // 以窗口实际客户区为准：事件可能因缓冲而滞后（DPI 切换后已拉回冻结帧矩形）。
+                let actual = self
+                    .window
+                    .as_ref()
+                    .map(|window| window.inner_size())
+                    .unwrap_or(raw_size);
+                let size = if actual.width > 0 && actual.height > 0 {
+                    actual
+                } else {
+                    raw_size
+                };
                 self.resize(size.width, size.height);
+                // DPI 切换时 winit 会把窗口挪到 OS 建议位置；覆盖层必须始终铺满冻结帧矩形。
+                self.ensure_frame_bounds();
+            }
+            WindowEvent::ScaleFactorChanged {
+                mut inner_size_writer,
+                ..
+            } => {
+                // winit 默认按 DPI 比重改窗口物理尺寸；覆盖层按物理像素 1:1 铺冻结帧，
+                // 保持尺寸不变，只让 egui 的 pixels_per_point 随事件更新即可。
+                let _ = inner_size_writer.request_inner_size(PhysicalSize::new(
+                    self.frame.width.max(1),
+                    self.frame.height.max(1),
+                ));
+                // 覆盖层显示期间事件若被缓冲，winit 已按建议矩形挪过窗口：同步拉回。
+                self.ensure_frame_bounds();
+                if self.active {
+                    self.request_redraw();
+                }
             }
             WindowEvent::RedrawRequested => {
                 // 先画，再判断自动选区——顺序反了会让调试用的停留期显示一片白。
@@ -1591,6 +1638,40 @@ impl Overlay {
         }
     }
 
+    /// 把窗口拉回冻结帧矩形（DPI 切换后 winit 会移动/缩放窗口）。已一致时零开销。
+    fn ensure_frame_bounds(&self) {
+        if !self.active {
+            return;
+        }
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let width = self.frame.width.max(1);
+        let height = self.frame.height.max(1);
+        let target_pos = (self.frame.origin_x, self.frame.origin_y);
+        let pos_ok = window
+            .outer_position()
+            .ok()
+            .is_some_and(|pos| pos.x == target_pos.0 && pos.y == target_pos.1);
+        let size_ok = window.inner_size() == PhysicalSize::new(width, height);
+        if pos_ok && size_ok {
+            return;
+        }
+        let applied = self
+            .options
+            .host
+            .as_ref()
+            .is_some_and(|host| host.set_bounds(target_pos.0, target_pos.1, width, height));
+        if !applied {
+            if !pos_ok {
+                window.set_outer_position(PhysicalPosition::new(target_pos.0, target_pos.1));
+            }
+            if !size_ok {
+                let _ = window.request_inner_size(PhysicalSize::new(width, height));
+            }
+        }
+    }
+
     /// 把事件先给 egui；返回 `true` 表示被消费（点在工具栏 / 输入框上）。
     fn forward_to_egui(&mut self, event: &WindowEvent) -> bool {
         // `RedrawRequested` 不能再喂给 egui：否则会在 RedrawRequested 内
@@ -1983,8 +2064,7 @@ impl Overlay {
         if self.pending_show {
             self.pending_show = false;
             if let Some(window) = self.window.as_ref() {
-                window.set_visible(true);
-                window.focus_window();
+                self.show_mapped(window);
                 window.request_redraw();
             }
         }
@@ -2525,11 +2605,10 @@ impl Overlay {
             self.style = style;
         }
         if let Some(action) = action {
+            // 不在绘制阶段隐藏窗口：本帧还没 present，提前 ShowWindow(SW_HIDE)
+            // 会让「贴图」交接失去最后一帧（Hub 的 hold_for_pin 失效）、露出实时桌面。
+            // 隐藏统一由 Hub 在 present 之后经 release_overlay/deactivate 执行。
             self.outcome = Some(action);
-            if let Some(window) = self.window.as_ref() {
-                window.set_visible(false);
-                window.request_redraw();
-            }
         }
         self.paint_text_editor(ctx, ppp);
     }

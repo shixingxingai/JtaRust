@@ -5,6 +5,26 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **工具栏「贴图」闪屏**：覆盖层不再在绘制阶段提前隐藏窗口，鼠标点工具栏
+  「复制/保存/贴图/取消」与键盘快捷键走同一交接路径，等贴图首帧上屏后才隐藏覆盖层；
+- **Win10 抓屏采集边框**：`IsBorderRequired` 在 Win10（≤19045）不可用，Auto 抓屏检测到
+  无法关闭采集边框后固定降级 GDI，避免每次抓屏/长截图边缘闪采集边框；显式
+  `[capture] backend = "wgc"` 仍保留原路径；
+- **任务栏按钮闪动与抢焦点**：winit 显示窗口时会重写 `GWL_EXSTYLE`，现在显示后只补写
+  `TOOLWINDOW/NOACTIVATE` 样式位（不再 `SetWindowPos(SWP_FRAMECHANGED)`），覆盖层与贴图
+  不再短暂出现在任务栏，贴图点击不抢焦点；
+- **贴图悬停重复重绘**：仅当指针进入/位于/离开工具条时重绘，静态贴图上的普通鼠标移动
+  不再整窗 present；
+- **贴图缩放/旋转拉伸**：移动+改尺寸合并为单次 `SetWindowPos`，并在滚轮/快捷键事件内
+  同步 configure + present，不再等下一轮 `RedrawRequested` 留下「新位置旧尺寸」中间帧；
+- **跨 DPI 显示器**：覆盖层与贴图处理 `ScaleFactorChanged`，用 `InnerSizeWriter` 保持
+  物理像素矩形（不随 DPI 放大发糊），并在 `Resized` 后把被 winit 挪走的窗口拉回原矩形；
+- **旧 Win10 抓屏贴图闪现**：`WDA_EXCLUDEFROMCAPTURE` 能力探测缓存；覆盖层截图路径把
+  `ShowWindow` 回退隐藏的贴图恢复推迟到覆盖层首帧上屏之后（在覆盖层下面恢复并重新置顶），
+  抓屏失败或覆盖层未打开时由 Drop 兜底恢复。
+
 ## [1.5.1] - 2026-12-10
 
 ### 修复

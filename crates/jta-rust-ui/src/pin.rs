@@ -89,8 +89,16 @@ pub trait PinWindowHost: Send + Sync {
     }
     /// 位置/缩放/透明度/旋转变化后持久化（PIN-04）。
     fn persist(&self, _key: u64, _placement: PinPlacement) {}
+    /// 单次 `SetWindowPos` 同时设置位置与尺寸；返回 `false` 时调用方回退 winit API。
+    fn set_bounds(&self, _key: u64, _x: i32, _y: i32, _width: u32, _height: u32) -> bool {
+        false
+    }
     /// 窗口已销毁：释放预算、从 app 的贴图表里移除。
     fn detached(&self, _key: u64) {}
+    /// 贴图窗口显示后回调：winit 的 `set_visible(true)` 会用缓存的 flags 重写
+    /// `GWL_EXSTYLE`（带回 `WS_EX_APPWINDOW`、冲掉 `TOOLWINDOW/NOACTIVATE`），
+    /// 平台层在显示后只写回样式位，避免任务栏按钮闪现与点击抢焦点。
+    fn after_show(&self, _key: u64) {}
 }
 
 #[derive(Clone, Default)]
@@ -431,6 +439,9 @@ impl PinApp {
             if pin.pending_show {
                 pin.pending_show = false;
                 pin.window.set_visible(true);
+                if let Some(host) = pin.host.as_ref() {
+                    host.after_show(key);
+                }
                 pin.window.request_redraw();
             }
             let id = window.id();
@@ -453,8 +464,34 @@ impl PinApp {
                 tracing::debug!(?window_id, ?event, "贴图窗口收到关闭事件");
                 self.remove(window_id);
             }
-            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                self.pins[index].resize(size.width, size.height);
+            WindowEvent::Resized(raw_size) if raw_size.width > 0 && raw_size.height > 0 => {
+                let pin = &mut self.pins[index];
+                // 以窗口实际客户区为准：事件可能因缓冲而滞后（DPI 切换后我们已拉回矩形）。
+                let actual = pin.window.inner_size();
+                let size = if actual.width > 0 && actual.height > 0 {
+                    actual
+                } else {
+                    raw_size
+                };
+                pin.resize(size.width, size.height);
+                // DPI 切换时 winit 会把窗口挪到 OS 建议位置；贴图几何只认 rect，
+                // 这里同步拉回（不需要时立即返回，不触发重绘）。
+                pin.ensure_bounds();
+            }
+            WindowEvent::ScaleFactorChanged {
+                mut inner_size_writer,
+                ..
+            } => {
+                // winit 默认按 DPI 比重改窗口物理尺寸，贴图会被算大发糊。
+                // 贴图按物理像素显示：保持 rect 尺寸不变，只让 egui 的
+                // pixels_per_point 随事件更新（物理坐标布局不变）。
+                let pin = &mut self.pins[index];
+                let target = PhysicalSize::new(pin.rect.width.max(1), pin.rect.height.max(1));
+                let _ = inner_size_writer.request_inner_size(target);
+                // 事件在拖拽期间会被 winit 缓冲，此时 writer 已失效、winit 已按
+                // DPI 改过窗口：直接同步拉回目标矩形，随后到达的 Resized 按实际尺寸忽略。
+                pin.ensure_bounds();
+                pin.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
                 self.pins[index].render();
@@ -500,8 +537,11 @@ impl PinApp {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                self.pins[index].hover = false;
-                self.pins[index].window.request_redraw();
+                let pin = &mut self.pins[index];
+                pin.hover = false;
+                pin.pointer_over_toolbar = false;
+                pin.toolbar_rect = None;
+                pin.window.request_redraw();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.pins[index].modifiers = modifiers.state();
@@ -580,6 +620,7 @@ impl PinApp {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(position) => (position.y / 20.0) as f32,
                 };
+                let mut rendered = false;
                 if pin.modifiers.control_key() {
                     pin.opacity = (pin.opacity + steps * 0.05).clamp(0.1, 1.0);
                     pin.mark_dirty();
@@ -587,7 +628,6 @@ impl PinApp {
                     // Alt+滚轮连续调整阴影强度（PIN-10），0 即关闭。
                     pin.shadow_strength = (pin.shadow_strength + steps * 0.1).clamp(0.0, 1.0);
                     pin.mark_dirty();
-                    pin.window.request_redraw();
                 } else {
                     let step =
                         if self.options.scale_step.is_finite() && self.options.scale_step > 0.0 {
@@ -600,12 +640,20 @@ impl PinApp {
                     if (pin.scale - old).abs() > f32::EPSILON {
                         pin.zoom_at = Some(Instant::now());
                         pin.resize_around_cursor(old);
+                        // 边界已原子改完：在本次事件内立刻 configure + present，
+                        // 不等下一轮 RedrawRequested，DWM 不会合成到拉伸的旧帧。
+                        pin.render();
+                        rendered = true;
                     }
                 }
-                pin.window.request_redraw();
+                if !rendered {
+                    pin.window.request_redraw();
+                }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 let shift = self.pins[index].modifiers.shift_key();
+                // 缩放/旋转已经在事件内同步渲染，避免再排队一次多余整窗重绘。
+                let mut rendered = false;
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) => {
                         if Instant::now() < self.esc_blocked_until {
@@ -623,9 +671,30 @@ impl PinApp {
                         }
                     }
                     Key::Character(text) => match text.as_str() {
-                        "+" | "=" => self.pins[index].scale_by(1.1),
-                        "-" | "_" => self.pins[index].scale_by(1.0 / 1.1),
-                        "r" | "R" => self.pins[index].rotate(),
+                        "+" | "=" => {
+                            let pin = &mut self.pins[index];
+                            let before = pin.scale;
+                            pin.scale_by(1.1);
+                            if (pin.scale - before).abs() > f32::EPSILON {
+                                pin.render();
+                                rendered = true;
+                            }
+                        }
+                        "-" | "_" => {
+                            let pin = &mut self.pins[index];
+                            let before = pin.scale;
+                            pin.scale_by(1.0 / 1.1);
+                            if (pin.scale - before).abs() > f32::EPSILON {
+                                pin.render();
+                                rendered = true;
+                            }
+                        }
+                        "r" | "R" => {
+                            let pin = &mut self.pins[index];
+                            pin.rotate();
+                            pin.render();
+                            rendered = true;
+                        }
                         "[" => {
                             let pin = &mut self.pins[index];
                             pin.opacity = (pin.opacity - 0.05).clamp(0.1, 1.0);
@@ -640,7 +709,7 @@ impl PinApp {
                     },
                     _ => {}
                 }
-                if let Some(pin) = self.pins.get_mut(index) {
+                if !rendered && let Some(pin) = self.pins.get_mut(index) {
                     pin.window.request_redraw();
                 }
             }
@@ -745,6 +814,11 @@ struct Pin {
     /// 穿透时鼠标进入左上热区后临时关闭穿透，离开窗口再恢复（PIN-08）。
     hotspot_armed: bool,
     hover: bool,
+    /// 上一次指针是否落在工具条矩形内（points）。只有在工具条上/进出工具条的
+    /// 那一次移动才需要整窗重绘，静态图片上的指针移动不再触发 present。
+    pointer_over_toolbar: bool,
+    /// 最近一帧画出的工具条矩形（points）；未显示工具条时为 None。
+    toolbar_rect: Option<Rect>,
     /// 最近一次鼠标位置（窗口局部物理坐标）。
     cursor: (i32, i32),
     /// 拖拽起点（屏幕物理坐标）；窗口移动时局部坐标会被抵消，必须用屏幕坐标求增量。
@@ -885,6 +959,8 @@ impl Pin {
             click_through: false,
             hotspot_armed: false,
             hover: false,
+            pointer_over_toolbar: false,
+            toolbar_rect: None,
             cursor: (0, 0),
             drag: None,
             last_click: None,
@@ -963,10 +1039,18 @@ impl Pin {
         let height = image_h + (SHADOW_MARGIN * 2) as u32;
         let x = image_x - SHADOW_MARGIN;
         let y = image_y - SHADOW_MARGIN;
-        self.window.set_outer_position(PhysicalPosition::new(x, y));
-        let _ = self
-            .window
-            .request_inner_size(PhysicalSize::new(width, height));
+        // 优先单次 SetWindowPos 原子移动+改尺寸（不在中间留下「新位置旧尺寸」帧）；
+        // 没有平台宿主（测试/单机回退）才退回 winit 两步接口。
+        let applied = self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.set_bounds(self.key, x, y, width, height));
+        if !applied {
+            self.window.set_outer_position(PhysicalPosition::new(x, y));
+            let _ = self
+                .window
+                .request_inner_size(PhysicalSize::new(width, height));
+        }
         self.rect = PhysicalRect::new(x, y, width, height);
     }
 
@@ -1004,11 +1088,49 @@ impl Pin {
     }
 
     fn resize(&mut self, width: u32, height: u32) {
+        if self.rect.width == width && self.rect.height == height {
+            // 自己用 `set_bounds` 改尺寸触发的 Resized 回声：矩形已经是最新，不重复重绘。
+            return;
+        }
         self.rect.width = width;
         self.rect.height = height;
         // 不在这里 configure：统一放到 render_inner 里，保证 configure 与
         // 下一次 present 在同一帧完成，中间不留下无有效画面的可见窗口。
         self.window.request_redraw();
+    }
+
+    /// 把窗口拉回 `rect` 记录的位置与尺寸（DPI 切换后 winit 会按 OS 建议挪窗/改尺寸）。
+    /// 已经一致时零开销返回。修正走单次 `SetWindowPos`，不产生多余重绘。
+    fn ensure_bounds(&mut self) {
+        let width = self.rect.width.max(1);
+        let height = self.rect.height.max(1);
+        let pos_ok = self
+            .window
+            .outer_position()
+            .ok()
+            .is_some_and(|pos| pos.x == self.rect.x && pos.y == self.rect.y);
+        let size_ok = self.window.inner_size() == PhysicalSize::new(width, height);
+        if pos_ok && size_ok {
+            return;
+        }
+        let applied = self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.set_bounds(self.key, self.rect.x, self.rect.y, width, height));
+        if !applied {
+            if !pos_ok {
+                self.window
+                    .set_outer_position(PhysicalPosition::new(self.rect.x, self.rect.y));
+            }
+            if !size_ok {
+                let _ = self
+                    .window
+                    .request_inner_size(PhysicalSize::new(width, height));
+            }
+        }
+        if !size_ok {
+            self.window.request_redraw();
+        }
     }
 
     /// 尺寸变化时只重建一次交换链；尺寸未变时完全跳过 configure。
@@ -1031,16 +1153,36 @@ impl Pin {
             return false;
         }
         let response = self.egui_state.on_window_event(self.window.as_ref(), event);
-        // 静态图片不因指针移动而重绘；只有悬停工具条可见时才需要跟踪按钮 hover。
+        // 静态图片不因指针移动而重绘；只有指针在工具条上（或刚从工具条移出，
+        // 需要清掉按钮 hover）时才放行重绘。egui-winit 对所有 CursorMoved 固定
+        // 返回 repaint=true，不能只靠 response.repaint 判断。
         let wants_repaint = response.repaint
             && match event {
-                WindowEvent::CursorMoved { .. } => self.hover && !self.click_through,
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.hover && !self.click_through && self.track_toolbar_pointer(*position)
+                }
                 _ => true,
             };
         if wants_repaint {
             self.window.request_redraw();
         }
         response.consumed
+    }
+
+    /// 更新「指针是否在工具条上」，返回本次移动是否需要重绘：
+    /// 进入、在工具条内移动、移出工具条各放行一次；在图片上的普通移动返回 false。
+    fn track_toolbar_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
+        let inside = self
+            .toolbar_rect
+            .is_some_and(|rect| rect.contains(self.to_points(position)));
+        let was_inside = self.pointer_over_toolbar;
+        self.pointer_over_toolbar = inside;
+        inside || was_inside
+    }
+
+    fn to_points(&self, position: PhysicalPosition<f64>) -> egui::Pos2 {
+        let ppp = self.egui.pixels_per_point().max(0.1);
+        pos2(position.x as f32 / ppp, position.y as f32 / ppp)
     }
 
     fn rebuild_gpu(&mut self) {
@@ -1226,6 +1368,9 @@ impl Pin {
         if self.pending_show {
             self.pending_show = false;
             self.window.set_visible(true);
+            if let Some(host) = self.host.as_ref() {
+                host.after_show(self.key);
+            }
             self.window.request_redraw();
         }
     }
@@ -1333,7 +1478,7 @@ impl Pin {
         }
 
         if self.hover && !self.click_through {
-            egui::Area::new(egui::Id::new(("pin-toolbar", self.key)))
+            let area = egui::Area::new(egui::Id::new(("pin-toolbar", self.key)))
                 .fixed_pos(pos2(6.0, (height - 30.0).max(0.0)))
                 .order(egui::Order::Foreground)
                 .movable(false)
@@ -1366,6 +1511,11 @@ impl Pin {
                             });
                         });
                 });
+            // 记下本帧工具条矩形，供 CursorMoved 判断是否落在工具条上。
+            self.toolbar_rect = Some(area.response.rect);
+        } else {
+            self.toolbar_rect = None;
+            self.pointer_over_toolbar = false;
         }
 
         if delta_opacity != 0.0 {

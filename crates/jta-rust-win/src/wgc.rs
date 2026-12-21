@@ -45,6 +45,11 @@ use windows::core::{BOOL, Interface};
 /// 直接回退 GDI 比让用户盯着旧画面强。
 const FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Win10（≤19045）没有 `GraphicsCaptureSession.IsBorderRequired`（需 build 20348+）：
+/// 调用失败时系统会在整个捕获会话期间给被抓显示器画一圈彩色采集边框，Win10 上
+/// 表现为每次抓屏屏幕边缘闪一下。Auto 路径不允许这种闪屏，带这个标记回退 GDI。
+pub(crate) const BORDER_UNSUPPORTED: &str = "系统不支持关闭 WGC 采集边框";
+
 /// 预热等待上限（含线程启动 + 设备创建）。
 const WARM_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -87,6 +92,8 @@ enum Job {
     Warm(Sender<Result<(), String>>),
     Capture {
         include_cursor: bool,
+        /// 是否允许「系统无法关闭采集边框」时仍然使用 WGC（仅用户显式指定 wgc）。
+        allow_border: bool,
         reply: Sender<Result<WgcFrame, String>>,
     },
 }
@@ -125,11 +132,12 @@ impl WgcWorker {
             .map_err(|_| "WGC 预热超时".to_string())?
     }
 
-    pub fn capture(&self, include_cursor: bool) -> Result<WgcFrame, String> {
+    pub fn capture(&self, include_cursor: bool, allow_border: bool) -> Result<WgcFrame, String> {
         let (reply, receiver) = channel();
         self.jobs
             .send(Job::Capture {
                 include_cursor,
+                allow_border,
                 reply,
             })
             .map_err(|_| "WGC 线程已退出".to_string())?;
@@ -153,10 +161,11 @@ fn worker(queue: Receiver<Job>) {
             }
             Job::Capture {
                 include_cursor,
+                allow_border,
                 reply,
             } => {
                 let result = match &context {
-                    Ok(context) => context.capture(include_cursor),
+                    Ok(context) => context.capture(include_cursor, allow_border),
                     Err(err) => Err(err.clone()),
                 };
                 let _ = reply.send(result);
@@ -239,7 +248,7 @@ impl Context {
         })
     }
 
-    fn capture(&self, include_cursor: bool) -> Result<WgcFrame, String> {
+    fn capture(&self, include_cursor: bool, allow_border: bool) -> Result<WgcFrame, String> {
         let targets = enumerate_monitors()?;
         if targets.is_empty() {
             return Err("没有可捕获的显示器".into());
@@ -262,7 +271,7 @@ impl Context {
         let mut setup = Duration::ZERO;
         for (handle, rect) in targets {
             let (pixels, first, read, setup_time) =
-                self.capture_monitor(handle, rect, include_cursor)?;
+                self.capture_monitor(handle, rect, include_cursor, allow_border)?;
             first_frame = first_frame.max(first);
             readback += read;
             setup += setup_time;
@@ -283,6 +292,7 @@ impl Context {
         handle: HMONITOR,
         rect: PhysicalRect,
         include_cursor: bool,
+        allow_border: bool,
     ) -> Result<(MonitorPixels, Duration, Duration, Duration), String> {
         let lookup_started = Instant::now();
         let cached = self.lookup_item(handle, rect);
@@ -294,24 +304,38 @@ impl Context {
         // 命中缓存时这一步接近 0；未命中则把 CreateForMonitor 的 30~35 ms 记进去。
         let item_time = lookup_started.elapsed();
 
-        let mut result =
-            match self.capture_with_item(&item, rect, include_cursor, Instant::now(), reused) {
-                Ok(result) => result,
-                Err(err) if reused => {
-                    // 缓存的捕获对象可能已随拓扑变化失效：丢掉重建一次再试。
-                    tracing::debug!(%err, "复用捕获对象失败，重建后重试");
-                    self.items.borrow_mut().remove(&handle_key(handle));
-                    let rebuild_started = Instant::now();
-                    let item = self.create_item(handle, rect)?;
-                    let rebuild_time = rebuild_started.elapsed();
-                    let mut result = self
-                        .capture_with_item(&item, rect, include_cursor, Instant::now(), false)
-                        .map_err(|err| format!("重建捕获对象后仍失败：{err}"))?;
-                    result.3 += rebuild_time;
-                    result
-                }
-                Err(err) => return Err(err),
-            };
+        let mut result = match self.capture_with_item(
+            &item,
+            rect,
+            include_cursor,
+            allow_border,
+            Instant::now(),
+            reused,
+        ) {
+            Ok(result) => result,
+            // 不支持关闭采集边框是系统能力问题，重建捕获对象无济于事。
+            Err(err) if reused && !err.contains(BORDER_UNSUPPORTED) => {
+                // 缓存的捕获对象可能已随拓扑变化失效：丢掉重建一次再试。
+                tracing::debug!(%err, "复用捕获对象失败，重建后重试");
+                self.items.borrow_mut().remove(&handle_key(handle));
+                let rebuild_started = Instant::now();
+                let item = self.create_item(handle, rect)?;
+                let rebuild_time = rebuild_started.elapsed();
+                let mut result = self
+                    .capture_with_item(
+                        &item,
+                        rect,
+                        include_cursor,
+                        allow_border,
+                        Instant::now(),
+                        false,
+                    )
+                    .map_err(|err| format!("重建捕获对象后仍失败：{err}"))?;
+                result.3 += rebuild_time;
+                result
+            }
+            Err(err) => return Err(err),
+        };
         result.3 += item_time;
         Ok(result)
     }
@@ -348,6 +372,7 @@ impl Context {
         item: &GraphicsCaptureItem,
         rect: PhysicalRect,
         include_cursor: bool,
+        allow_border: bool,
         setup_started: Instant,
         reused: bool,
     ) -> Result<(MonitorPixels, Duration, Duration, Duration), String> {
@@ -374,7 +399,14 @@ impl Context {
         tracing::debug!(item_ms, pool_ms, session_ms, reused, "WGC 会话建立各阶段");
 
         // Win11 默认给被捕获对象画黄框，会录进截图里；光标默认不抓（§9.6）。
-        let _ = session.SetIsBorderRequired(false);
+        // Win10（≤19045）没有这个 API：调用失败时系统会在会话期间给显示器画
+        // 一圈采集边框。Auto 路径（allow_border=false）直接报错交回上层固定降级 GDI；
+        // 用户显式指定 WGC 时保留抓屏能力（边框可见）。
+        if session.SetIsBorderRequired(false).is_err() && !allow_border {
+            let _ = session.Close();
+            let _ = pool.Close();
+            return Err(BORDER_UNSUPPORTED.to_owned());
+        }
         let _ = session.SetIsCursorCaptureEnabled(include_cursor);
 
         let (arrived_tx, arrived_rx) = channel();

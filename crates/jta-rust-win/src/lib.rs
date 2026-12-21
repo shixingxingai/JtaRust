@@ -160,6 +160,9 @@ struct Adaptive {
 struct AdaptiveInner {
     slow_streak: u32,
     skip_wgc_once: bool,
+    /// 当前系统无法关闭 WGC 采集边框（Win10 ≤19045）：Auto 下永久固定走 GDI，
+    /// 避免每次抓屏屏幕边缘都闪一下采集边框。
+    wgc_unusable: bool,
 }
 
 impl Adaptive {
@@ -170,7 +173,9 @@ impl Adaptive {
             CapturePreference::Gdi => CaptureBackend::Gdi,
             CapturePreference::Auto => {
                 let mut inner = self.lock();
-                if inner.skip_wgc_once {
+                if inner.wgc_unusable {
+                    CaptureBackend::Gdi
+                } else if inner.skip_wgc_once {
                     inner.skip_wgc_once = false;
                     CaptureBackend::Gdi
                 } else {
@@ -203,6 +208,15 @@ impl Adaptive {
     fn record_failure(&self) {
         let mut inner = self.lock();
         inner.skip_wgc_once = true;
+        inner.slow_streak = 0;
+    }
+
+    /// 系统层能力缺失（Win10 无法关闭 WGC 采集边框）：Auto 永远不再尝试 WGC，
+    /// 否则每次抓屏都会重新踩一次边框闪烁。用户显式 `backend = "wgc"` 仍可用。
+    fn record_unusable(&self) {
+        let mut inner = self.lock();
+        inner.wgc_unusable = true;
+        inner.skip_wgc_once = false;
         inner.slow_streak = 0;
     }
 
@@ -351,8 +365,17 @@ impl WinBackend {
             CaptureBackend::Wgc => match self.capture_with_wgc(bounds) {
                 Ok(result) => result,
                 Err(err) => {
-                    tracing::warn!(%err, "WGC 抓取失败，回退 GDI");
-                    self.adaptive.record_failure();
+                    let border_unsupported = err.to_string().contains(wgc::BORDER_UNSUPPORTED);
+                    tracing::warn!(%err, border_unsupported, "WGC 抓取失败，回退 GDI");
+                    if border_unsupported {
+                        tracing::warn!(
+                            "系统无法关闭 WGC 采集边框（Win10），之后 Auto 固定走 GDI；\
+                             需要 WGC 可在配置里显式设 [capture] backend = \"wgc\""
+                        );
+                        self.adaptive.record_unusable();
+                    } else {
+                        self.adaptive.record_failure();
+                    }
                     (capture_rect_gdi(bounds)?, CaptureBackend::Gdi)
                 }
             },
@@ -371,9 +394,11 @@ impl WinBackend {
     }
 
     fn capture_with_wgc(&self, bounds: PhysicalRect) -> Result<(Vec<u8>, CaptureBackend)> {
+        // 只有用户显式 `backend = "wgc"` 才允许带采集边框抓取；Auto 下边框闪屏视为不可用。
+        let allow_border = self.options.preference == CapturePreference::Wgc;
         let frame = self
             .worker()
-            .capture(self.options.include_cursor)
+            .capture(self.options.include_cursor, allow_border)
             .map_err(PlatformError::Os)?;
 
         if frame.bounds != bounds {
@@ -1526,6 +1551,32 @@ mod tests {
         assert_eq!(
             adaptive.choose(CapturePreference::Auto),
             CaptureBackend::Wgc
+        );
+    }
+
+    #[test]
+    fn adaptive_unusable_wgc_sticks_to_gdi_but_forced_wgc_still_works() {
+        let adaptive = Adaptive::default();
+        adaptive.record_unusable();
+        assert_eq!(
+            adaptive.choose(CapturePreference::Auto),
+            CaptureBackend::Gdi,
+            "无法关闭采集边框后 Auto 永久降级 GDI，不再每屏闪边框"
+        );
+        assert_eq!(
+            adaptive.choose(CapturePreference::Auto),
+            CaptureBackend::Gdi
+        );
+        assert_eq!(
+            adaptive.choose(CapturePreference::Wgc),
+            CaptureBackend::Wgc,
+            "显式指定 wgc 仍保留原抓取能力"
+        );
+        assert_eq!(adaptive.choose(CapturePreference::Gdi), CaptureBackend::Gdi);
+        assert_eq!(
+            adaptive.choose(CapturePreference::Auto),
+            CaptureBackend::Gdi,
+            "强制 WGC 的尝试不会清掉不可用标记"
         );
     }
 
