@@ -9,7 +9,7 @@
 
 /docs
 .workbuddy/
-
+.trae/
 # cargo-cyclonedx 在仓库根生成，打包脚本会挪到 dist；不入库
 /bom.xml
 
