@@ -44,7 +44,7 @@ winit = "0.30"
 wgpu = "24"
 egui = "0.31"
 egui-wgpu = "0.31"
-egui-winit = { version = "0.31", default-features = false }
+egui-winit = { version = "0.38", default-features = false }
 pollster = "0.4"
 
 # OUT-02：文件名模板要本地时间；JPG 用轻量编码器（不引 image 全家桶）。
