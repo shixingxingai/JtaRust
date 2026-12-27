@@ -268,7 +268,12 @@ fn create_gpu() -> Option<GpuContext> {
         None,
     ))
     .ok()?;
-    tracing::debug!(
+    let info = adapter.get_info();
+    tracing::info!(
+        backend = ?info.backend,
+        adapter = %info.name,
+        vendor = info.vendor,
+        device = info.device,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "wgpu 设备预热完成"
     );
@@ -323,18 +328,24 @@ pub(crate) fn release_gpu() {
     }
 }
 
-/// 后台预热 GPU（适配器 + 设备 ≈ 270 ms）。首次截图前调用；失败不影响功能，
-/// 只是这一次截图会现场付这笔钱。
+/// 后台预热 GPU（适配器 + 设备 ≈ 270 ms）。截图或 F3 贴图前调用；失败不影响功能，
+/// 只是这一次会现场付这笔钱。同一时刻最多一个预热线程在跑，避免重复枚举适配器。
 pub fn prewarm_gpu() {
     if has_gpu() {
+        return;
+    }
+    static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARMING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
     let spawned = std::thread::Builder::new()
         .name("jta-rust-gpu-warm".into())
         .spawn(|| {
             let _ = shared_gpu();
+            WARMING.store(false, std::sync::atomic::Ordering::Release);
         });
     if let Err(err) = spawned {
+        WARMING.store(false, std::sync::atomic::Ordering::Release);
         tracing::debug!(%err, "无法创建 GPU 预热线程");
     }
 }
@@ -681,21 +692,25 @@ impl Overlay {
             self.resize(width.get(), height.get());
             window.set_ime_allowed(false);
             // 保持在隐藏状态渲染首帧：冻结帧纹理上传 + present 完成后再显示，
-            // 避免窗口先映射成上一帧/空白 surface 造成闪屏。
+            // 避免窗口先映射成上一帧/空白 surface 造成闪屏。active 必须先置 true，
+            // 保证首轮 render_inner 不会被非活跃保护拦截。
+            self.active = true;
             self.present_first_frame_and_show(&window);
         }
-        self.active = true;
         Ok(())
     }
 
-    /// 一次截图结束后释放冻结帧/纹理，但保留窗口与管线给下一次热键（§8.3）。
+    /// 一次截图结束后释放冻结帧/纹理，但保留窗口、交换链尺寸与管线给下一次热键（§8.3）。
     pub(crate) fn deactivate(&mut self) {
+        // 先置非活跃，阻止隐藏过程中到达的 WM_SIZE/RedrawRequested 把交换链改成别的尺寸。
+        self.active = false;
         self.pending_show = false;
         self.held = false;
         if let Some(window) = self.window.as_ref() {
             window.set_visible(false);
-            let _ = window.request_inner_size(PhysicalSize::new(1, 1));
         }
+        // 不再 request_inner_size(1×1) 和 surface.configure(1×1)：复用时若分辨率不变，
+        // 交换链尺寸保持原样，下一次截图零次 ResizeBuffers，避免 DWM 反复重建交换链闪屏。
         self.chunks.clear();
         self.magnifier = None;
         self.magnifier_cursor = None;
@@ -708,21 +723,16 @@ impl Overlay {
         self.text_editor = None;
         self.outcome = None;
         self.autoselect = None;
-        self.active = false;
         self.frame = FrozenFrame::new(1, 1, 0, 0, Arc::from(vec![0u8; 4].into_boxed_slice()));
-        if let (Some(config), Some(surface), Some(device)) = (
-            self.config.as_mut(),
-            self.surface.as_ref(),
-            self.device.as_ref(),
-        ) {
-            config.width = 1;
-            config.height = 1;
-            surface.configure(device, config);
-        }
+        self.size = (NonZeroU32::MIN, NonZeroU32::MIN);
     }
 
     /// 处理一个窗口事件；返回 `true` 表示本次截图已有结局（`outcome` 非空）。
     pub(crate) fn handle_event(&mut self, event: WindowEvent) -> bool {
+        // 非活跃（已隐藏待复用）窗口不处理输入/尺寸/重绘事件。
+        if !self.active {
+            return false;
+        }
         // 贴图交接期间只保留画面，不再处理输入，避免覆盖层状态被二次修改。
         if self.held {
             return false;
@@ -1351,6 +1361,9 @@ impl Overlay {
 
     /// 返回 `true` 表示覆盖层已结束，调用方可以取 outcome 并销毁窗口。
     pub(crate) fn tick(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
         if self.outcome.is_some() {
             return true;
         }
@@ -1962,6 +1975,9 @@ impl Overlay {
     }
 
     fn render_inner(&mut self) {
+        if !self.active {
+            return;
+        }
         if self.rebuild_pending {
             self.rebuild_gpu();
             return;
@@ -2061,11 +2077,15 @@ impl Overlay {
         frame.present();
 
         // 首帧已经完整上屏，此时再显示窗口，DWM 不会有未初始化 surface 的一帧。
+        // 普通运行不再追加 request_redraw（首帧已完整）；仅无人值守 autoselect 钩子
+        // 依赖后续 RedrawRequested 推进自动提交，给它保留一次请求避免测试钩子退化。
         if self.pending_show {
             self.pending_show = false;
             if let Some(window) = self.window.as_ref() {
                 self.show_mapped(window);
-                window.request_redraw();
+                if self.autoselect.is_some() {
+                    window.request_redraw();
+                }
             }
         }
 

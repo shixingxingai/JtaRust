@@ -18,7 +18,7 @@ pub use system::{
     WinAutostart, WinFileDialog, WinHotkeys, WinSingleInstance, WinTray, attach_console,
     remove_legacy_autostart, trim_working_set,
 };
-pub use window::WinWindow;
+pub use window::{WinWindow, flush_dwm_composition};
 
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,7 +32,9 @@ use jta_rust_platform::{
     Result, ScreenCapture, ScrollDirection, ScrollInput, WindowId,
 };
 use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, LPARAM, POINT, RECT, TRUE};
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BITMAPV5HEADER, BitBlt, CAPTUREBLT,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
@@ -504,26 +506,25 @@ impl ScreenCapture for WinBackend {
     }
 
     fn request_region(&self, region: PhysicalRect, tx: ImageSender) -> Result<()> {
-        let backend = self.clone();
+        // 只抓目标矩形本身：不再抓全虚拟桌面再裁剪（小选区也付出整块三屏内存），
+        // 也不为每帧建立 WGC 捕获会话（Win10 边框与启动延迟的主要来源）。
         std::thread::Builder::new()
             .name("jta-rust-region".into())
             .spawn(move || {
-                let result = backend
-                    .capture_virtual_desktop_sync()
-                    .and_then(|frame| crop_frame(&frame, region));
+                let result = capture_region_gdi_no_cursor(region);
                 let _ = tx.send(result);
-                backend.schedule_wgc_idle_release();
             })
             .map_err(|err| PlatformError::Os(format!("创建区域捕获线程失败：{err}")))?;
         Ok(())
     }
 
     fn request_region_no_cursor(&self, region: PhysicalRect, tx: ImageSender) -> Result<()> {
-        // 自动滚动会把光标停在目标窗口中间；长期抓取必须临时关掉光标合成，
-        // 否则每一帧都会把同一个箭头拼进长图。
-        let mut backend = self.clone();
-        backend.options.include_cursor = false;
-        backend.request_region(region, tx)
+        // 长截图调用方（capture_region_once）本身就在后台采集线程里同步等结果：
+        // 直接在当前线程抓目标区域再投递，不再每帧额外 spawn 一个 OS 线程。
+        // BitBlt 本身不合成鼠标光标，天然满足「不把光标拼进长图」。
+        let result = capture_region_gdi_no_cursor(region);
+        let _ = tx.send(result);
+        Ok(())
     }
 }
 
@@ -906,8 +907,22 @@ fn compose_virtual_desktop(
 
 // ── GDI 抓屏 ────────────────────────────────────────────────────────────
 
+fn capture_region_gdi_no_cursor(region: PhysicalRect) -> Result<RawImage> {
+    if region.width == 0 || region.height == 0 {
+        return Err(PlatformError::Os(format!("抓取区域尺寸为 0：{region}")));
+    }
+    let rgba = capture_rect_gdi(region)?;
+    RawImage::from_rgba(region.width, region.height, rgba)
+        .ok_or_else(|| PlatformError::Os("区域抓图结果长度不一致".into()))
+}
+
 /// 用 `BitBlt(SRCCOPY | CAPTUREBLT)` 抓 `rect`（`ScreenSpace` 物理像素）。
 fn capture_rect_gdi(rect: PhysicalRect) -> Result<Vec<u8>> {
+    // 读屏幕 DC 前先等一次 DWM 合成：让 WDA 排除/窗口显隐/滚动像素更新反映到屏幕表面，
+    // 降低抓到滚动中途撕裂帧或尚未生效的贴图显隐状态的概率。
+    unsafe {
+        let _ = DwmFlush();
+    }
     let width = i32::try_from(rect.width)
         .map_err(|_| PlatformError::Os(format!("抓取宽度过大：{}", rect.width)))?;
     let height = i32::try_from(rect.height)
@@ -1410,10 +1425,8 @@ fn encode_png(image: &RawImage) -> std::result::Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// 从虚拟桌面帧中裁剪一个严格位于范围内的矩形。
-///
-/// 长截图要求固定视口：调用方传入的 `region` 必须完整落在帧内，
-/// 否则静默裁剪会让后续帧尺寸漂移，重叠检测随之失效。
+/// 从虚拟桌面帧中裁剪一个严格位于范围内的矩形（单测辅助；生产区域直抓见 `capture_region_gdi_no_cursor`）。
+#[cfg(test)]
 fn crop_frame(frame: &CapturedFrame, region: PhysicalRect) -> Result<RawImage> {
     if !frame.bounds().contains_rect(region) {
         return Err(PlatformError::Os(format!(
@@ -1482,6 +1495,12 @@ mod tests {
             captured_at: Instant::now(),
         };
         assert!(crop_frame(&frame, PhysicalRect::new(1, 1, 4, 4)).is_err());
+    }
+
+    #[test]
+    fn region_capture_rejects_zero_size_without_touching_screen_dc() {
+        assert!(capture_region_gdi_no_cursor(PhysicalRect::new(0, 0, 0, 100)).is_err());
+        assert!(capture_region_gdi_no_cursor(PhysicalRect::new(0, 0, 100, 0)).is_err());
     }
 
     #[test]

@@ -31,8 +31,8 @@ use crate::settings::{SettingsApp, SettingsOptions};
 /// 取值兼顾「连续截图仍复用」与「长时间挂机不占显存/私有内存」。
 const IDLE_RELEASE: Duration = Duration::from_secs(60);
 
-/// 「贴图」交接的最长等待：超时仍未见贴图首帧就恢复覆盖层隐藏，避免卡死。
-const OVERLAY_PIN_HANDOFF_TIMEOUT: Duration = Duration::from_millis(800);
+/// 「贴图」交接的最长等待：超时仍未见贴图首帧就恢复/释放旧窗口等待状态，避免卡死。
+const PIN_HANDOFF_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// 从任意线程投递给 UI 主线程的命令。
 pub enum UiCommand {
@@ -55,6 +55,9 @@ pub struct OverlayJob {
 pub struct PinJob {
     pub images: Vec<PinImage>,
     pub options: PinOptions,
+    /// 长截图预览点「贴图」时为 true：预览窗保持可见到新贴图首帧上屏后再关闭；
+    /// 若贴图创建失败/超时则保留预览窗，避免用户丢失刚拼好的长图。
+    pub close_long_capture_on_pin: bool,
 }
 
 pub struct SettingsJob {
@@ -95,6 +98,8 @@ pub struct Hub {
     idle_since: Option<Instant>,
     /// 「贴图」提交后覆盖层保持可见的截止时间；贴图首帧上屏或超时后释放。
     overlay_hold_until: Option<Instant>,
+    /// 长截图预览转贴图：预览窗保持可见的截止时间；贴图首帧上屏后关闭，超时也保留预览。
+    long_capture_hold_until: Option<Instant>,
 }
 
 impl Hub {
@@ -152,14 +157,14 @@ impl Hub {
         }
         if hold_for_pin {
             overlay.hold_for_pin();
-            self.overlay_hold_until = Some(Instant::now() + OVERLAY_PIN_HANDOFF_TIMEOUT);
+            self.overlay_hold_until = Some(Instant::now() + PIN_HANDOFF_TIMEOUT);
             info!("等待贴图首帧上屏后再关闭覆盖层");
             return;
         }
         self.release_overlay();
     }
 
-    /// 释放覆盖层窗口（隐藏并缩到 1×1），并短暂屏蔽 Esc 穿透。
+    /// 隐藏覆盖层（保留交换链尺寸供下次复用），并短暂屏蔽 Esc 穿透。
     fn release_overlay(&mut self) {
         self.overlay_hold_until = None;
         if let Some(overlay) = self.overlay.as_mut() {
@@ -176,9 +181,15 @@ impl Hub {
         if self.pins.is_none() {
             self.pins = Some(PinApp::new(job.options));
         }
+        let hold_for_long_capture = job.close_long_capture_on_pin && self.long_capture.is_some();
+        if hold_for_long_capture {
+            self.long_capture_hold_until = Some(Instant::now() + PIN_HANDOFF_TIMEOUT);
+        }
+        let hold_for_pin =
+            self.overlay_hold_until.is_some() || self.long_capture_hold_until.is_some();
         if let Some(pins) = self.pins.as_mut() {
             let count = job.images.len();
-            if self.overlay_hold_until.is_some() {
+            if hold_for_pin {
                 pins.set_first_present_callback(Arc::new(|| {
                     let _ = dispatch(UiCommand::PinPresented);
                 }));
@@ -250,6 +261,12 @@ impl ApplicationHandler<UiCommand> for Hub {
                 if self.overlay_hold_until.is_some() {
                     info!("贴图首帧已上屏，关闭覆盖层");
                     self.release_overlay();
+                }
+                if self.long_capture_hold_until.take().is_some() {
+                    info!("贴图首帧已上屏，关闭长截图预览窗");
+                    if let Some(mut preview) = self.long_capture.take() {
+                        preview.dismiss_for_pin_handoff();
+                    }
                 }
             }
             UiCommand::Quit => {
@@ -325,6 +342,7 @@ impl ApplicationHandler<UiCommand> for Hub {
             if closed {
                 info!("长截图窗口已关闭");
                 self.long_capture = None;
+                self.long_capture_hold_until = None;
             }
         }
     }
@@ -349,6 +367,7 @@ impl ApplicationHandler<UiCommand> for Hub {
         {
             info!("长截图窗口已回收");
             self.long_capture = None;
+            self.long_capture_hold_until = None;
         }
 
         // 穿透热区与位置持久化需要 50 ms 级轮询；其余时间保持 Wait，不空转。
@@ -371,6 +390,15 @@ impl ApplicationHandler<UiCommand> for Hub {
             if Instant::now() >= deadline {
                 warn!("等待贴图首帧超时，恢复隐藏覆盖层");
                 self.release_overlay();
+            } else {
+                next_wake = Some(next_wake.map_or(deadline, |current| current.min(deadline)));
+            }
+        }
+        // 长截图转贴图超时：保留预览窗，避免把用户的长图结果关掉；只解除等待。
+        if let Some(deadline) = self.long_capture_hold_until {
+            if Instant::now() >= deadline {
+                warn!("等待长截图转贴图首帧超时，保留预览窗");
+                self.long_capture_hold_until = None;
             } else {
                 next_wake = Some(next_wake.map_or(deadline, |current| current.min(deadline)));
             }

@@ -1,8 +1,9 @@
 //! M4 贴图窗口（§5.4 / §9.4）。
 //!
-//! 每张贴图 = 一个 winit 窗口 + 一个 wgpu surface，共享覆盖层预热好的 Device/Queue。
-//! 透明度走 shader/顶点色乘 alpha，不调用 `SetLayeredWindowAttributes`；
-//! 穿透、置顶、cloaking 全部通过 `PinWindowHost` 回调到平台层，UI 不碰原生句柄。
+//! 每张贴图 = 一个 winit 窗口 + 离屏 wgpu 渲染目标（共享覆盖层预热的 Device/Queue）。
+//! 透明度在离屏渲染中以预乘 alpha 计算，读回 BGRA 后经 `PinWindowHost::present_layered`
+//! 由平台层 `UpdateLayeredWindow` 做像素级分层合成（Windows 10 不依赖交换链 alpha 模式）；
+//! 穿透、置顶、显隐全部通过 `PinWindowHost` 回调到平台层，UI 不碰原生句柄。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -99,6 +100,11 @@ pub trait PinWindowHost: Send + Sync {
     /// `GWL_EXSTYLE`（带回 `WS_EX_APPWINDOW`、冲掉 `TOOLWINDOW/NOACTIVATE`），
     /// 平台层在显示后只写回样式位，避免任务栏按钮闪现与点击抢焦点。
     fn after_show(&self, _key: u64) {}
+    /// 分层窗口逐像素呈现：传入紧凑预乘 BGRA 像素与目标外框矩形，平台层原子更新
+    /// 位置、尺寸和画面；`show` 为 true 时在像素写入后显示窗口。返回是否成功上屏。
+    fn present_layered(&self, _key: u64, _rect: PhysicalRect, _bgra: &[u8], _show: bool) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Default)]
@@ -244,6 +250,13 @@ pub fn image_pixels(image: &RawImage) -> u64 {
     image.width as u64 * image.height as u64
 }
 
+/// `copy_texture_to_buffer` 的每行字节数：按 wgpu 要求的 256 字节对齐向上取整。
+fn layered_bytes_per_row(width: u32) -> u64 {
+    let row = u64::from(width.max(1)) * 4;
+    let align = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    row.div_ceil(align) * align
+}
+
 pub fn run_pins(images: Vec<PinImage>, options: PinOptions) -> Result<()> {
     if images.is_empty() {
         return Ok(());
@@ -386,9 +399,11 @@ impl PinApp {
                 .with_title("JtaRust")
                 .with_decorations(false)
                 .with_resizable(false)
-                .with_transparent(true)
+                // 透明由平台层 WS_EX_LAYERED + UpdateLayeredWindow 逐像素合成；
+                // 不开 winit transparent（它会启用 DWM blur-behind 并影响分层像素）。
+                .with_transparent(false)
                 .with_window_level(WindowLevel::AlwaysOnTop)
-                // 先隐藏创建：首帧 present 完成后再显示，避免 DWM 合成未初始化 surface。
+                // 先隐藏创建：离屏首帧写入分层位图后再由平台层 ShowWindow 显示。
                 .with_visible(false)
                 .with_position(PhysicalPosition::new(x, y))
                 .with_inner_size(PhysicalSize::new(width, height));
@@ -430,26 +445,37 @@ impl PinApp {
                     continue;
                 }
             };
-            // 隐藏窗口内先完成首帧 present；失败时在隐藏状态重试一次再兜底显示。
+            // 隐藏窗口内先渲染离屏首帧并写入分层位图，成功上屏后平台层直接显示。
+            // 不在失败时强行 set_visible(true)，避免把空白窗口映射出来造成白/黑闪。
             pin.pending_show = true;
             pin.render();
             if pin.pending_show {
                 pin.render();
             }
             if pin.pending_show {
-                pin.pending_show = false;
-                pin.window.set_visible(true);
-                if let Some(host) = pin.host.as_ref() {
-                    host.after_show(key);
-                }
                 pin.window.request_redraw();
             }
             let id = window.id();
             self.by_window.insert(id, self.pins.len());
             self.keys.insert(id, key);
             self.pins.push(pin);
+            let index = self.pins.len() - 1;
+            // 首帧已由平台层写入并显示（且平台层已 flush DWM），可立即触发交接回调，
+            // 不依赖之后是否还会收到 RedrawRequested。
+            self.maybe_notify_first_present(index, id);
             // 新窗口刚创建时是置顶层最后一员，后续点击它不必再提升。
             self.last_raised = Some(id);
+        }
+    }
+
+    /// 只在本次新增批次的第一张贴图首次上屏后回调一次（与已有贴图的重绘隔离）。
+    fn maybe_notify_first_present(&mut self, index: usize, window_id: WindowId) {
+        let is_new_pin = self.first_present_key == self.keys.get(&window_id).copied();
+        if !self.first_present_sent && is_new_pin && self.pins[index].presented_once {
+            self.first_present_sent = true;
+            if let Some(callback) = self.first_present.take() {
+                callback();
+            }
         }
     }
 
@@ -495,15 +521,7 @@ impl PinApp {
             }
             WindowEvent::RedrawRequested => {
                 self.pins[index].render();
-                // 首帧真正 present 之后再通知调用方，避免覆盖层先隐藏造成桌面空档。
-                // 只认这批新增贴图的第一张，已有贴图的重绘不能提前触发交接。
-                let is_new_pin = self.first_present_key == self.keys.get(&window_id).copied();
-                if !self.first_present_sent && is_new_pin && self.pins[index].presented_once {
-                    self.first_present_sent = true;
-                    if let Some(callback) = self.first_present.take() {
-                        callback();
-                    }
-                }
+                self.maybe_notify_first_present(index, window_id);
                 if self.pins[index].close_requested {
                     self.pins[index].flush_persist(true);
                     self.remove(window_id);
@@ -524,8 +542,14 @@ impl PinApp {
                     let dx = global.0 - grab.0;
                     let dy = global.1 - grab.1;
                     let moved = pin.rect.offset(dx, dy);
-                    pin.window
-                        .set_outer_position(PhysicalPosition::new(moved.x, moved.y));
+                    // 分层窗口移动不重绘像素：单次 SetWindowPos(SWP_NOREDRAW) 由 DWM 直接平移位图。
+                    let applied = pin.host.as_ref().is_some_and(|host| {
+                        host.set_bounds(pin.key, moved.x, moved.y, moved.width, moved.height)
+                    });
+                    if !applied {
+                        pin.window
+                            .set_outer_position(PhysicalPosition::new(moved.x, moved.y));
+                    }
                     pin.rect = moved;
                     pin.drag = Some(global);
                     pin.mark_dirty();
@@ -766,6 +790,8 @@ impl PinApp {
                     host.set_click_through(pin.key, true);
                 }
                 pin.window.set_cursor(CursorIcon::Default);
+                // 离开热区后恢复穿透：重绘一帧把左上角 24×24 热区提示清掉。
+                pin.window.request_redraw();
             }
         }
     }
@@ -832,20 +858,26 @@ struct Pin {
     close_requested: bool,
     egui: egui::Context,
     egui_state: egui_winit::State,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    /// 离屏渲染目标（非 sRGB BGRA，egui 输出精确 sRGB 编码的预乘像素）与读回缓冲。
+    /// 不直接给窗口建交换链，避免 Windows 上 `DXGI_ALPHA_MODE_IGNORE` 的黑边/黑底问题。
+    target: Option<wgpu::Texture>,
+    target_view: Option<wgpu::TextureView>,
+    target_size: (u32, u32),
+    readback: Option<wgpu::Buffer>,
+    readback_stride: u32,
+    layered_bgra: Vec<u8>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: egui_wgpu::Renderer,
     texture: egui::TextureHandle,
-    /// 当前纹理是否使用最近邻放大（`scale > 1.0`，§9.4）。
-    texture_nearest: bool,
-    /// 连续 surface 失败次数；3 次后重建设备（§6.3）。
-    surface_lost: u32,
+    /// 连续离屏读回/GPU 失败次数；达到 3 次后重建设备资源。
+    gpu_errors: u32,
+    /// 首次上屏前的连续呈现失败次数；达到上限后关闭窗口释放预算，避免隐形占位。
+    present_failures: u8,
     rebuild_pending: bool,
-    /// 首帧 present 前保持隐藏，present 完成后再显示（消除贴图创建白闪/黑闪）。
+    /// 首帧写入分层位图前保持隐藏，像素上屏后再显示（消除贴图创建白闪/黑闪）。
     pending_show: bool,
-    /// 是否至少成功 present 过一帧。
+    /// 是否至少成功呈现过一层像素帧。
     presented_once: bool,
     host: Option<Arc<dyn PinWindowHost>>,
     copy: Option<ImageSink>,
@@ -863,34 +895,21 @@ impl Pin {
         persist_key: Option<u64>,
         options: &PinOptions,
     ) -> Result<Self> {
-        let (instance, adapter, device, queue) = gpu_for(&window)?;
-        let surface = instance
-            .create_surface(window.clone())
-            .context("创建贴图 surface 失败")?;
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|format| format.is_srgb())
-            .unwrap_or(*caps.formats.first().context("surface 无可用格式")?);
-        let alpha_mode = caps
-            .alpha_modes
-            .iter()
-            .copied()
-            .find(|mode| *mode == wgpu::CompositeAlphaMode::PreMultiplied)
-            .unwrap_or(caps.alpha_modes[0]);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: rect.width,
-            height: rect.height,
-            present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 1,
-        };
-        surface.configure(&device, &config);
+        let gpu = overlay::shared_gpu().context("贴图初始化共享 GPU 失败")?;
+        let device = gpu.device;
+        let queue = gpu.queue;
+        let info = gpu.adapter.get_info();
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        // 像素级透明交给平台层分层窗口合成，不依赖 surface alpha_modes（实测 Win11/Win10
+        // 的 Vulkan/DX12 交换链常只给 Opaque）。打印诊断信息便于核对显卡与后端差异。
+        tracing::info!(
+            key,
+            backend = ?info.backend,
+            adapter = %info.name,
+            offscreen_format = ?format,
+            presentation = "layered_premultiplied_bgra",
+            "贴图使用离屏预乘渲染 + 分层窗口像素合成"
+        );
 
         let egui = egui::Context::default();
         if let Some(font) = options.font {
@@ -931,12 +950,9 @@ impl Pin {
         let texture = egui.load_texture(
             "jta-rust-pin",
             pixels,
+            // 固定线性过滤：不随 scale 跨过 100% 重建纹理/重传像素，消除阈值处的跳变与卡顿。
             TextureOptions {
-                magnification: if placement.scale > 1.0 {
-                    egui::TextureFilter::Nearest
-                } else {
-                    egui::TextureFilter::Linear
-                },
+                magnification: egui::TextureFilter::Linear,
                 minification: egui::TextureFilter::Linear,
                 ..Default::default()
             },
@@ -971,14 +987,18 @@ impl Pin {
             close_requested: false,
             egui,
             egui_state,
-            surface,
-            config,
+            target: None,
+            target_view: None,
+            target_size: (0, 0),
+            readback: None,
+            readback_stride: 0,
+            layered_bgra: Vec::new(),
             device,
             queue,
             renderer,
             texture,
-            texture_nearest: placement.scale > 1.0,
-            surface_lost: 0,
+            gpu_errors: 0,
+            present_failures: 0,
             rebuild_pending: false,
             pending_show: false,
             presented_once: false,
@@ -1031,26 +1051,15 @@ impl Pin {
         }
     }
 
-    /// 按图片区域左上角定位窗口。surface 尺寸只在这里记录，
-    /// 真正 configure 统一放在渲染前，保证一次尺寸变化只重建一次交换链。
+    /// 按图片区域左上角计算窗口矩形。分层窗口由 `present_layered` 在同一次
+    /// `UpdateLayeredWindow` 里原子提交位置、尺寸与新像素，这里不提前改窗口外框，
+    /// 避免「先挪窗、下一帧才换像素」造成的拉伸/错位中间帧。
     fn place_image(&mut self, image_x: i32, image_y: i32) {
         let (image_w, image_h) = self.image_size();
         let width = image_w + (SHADOW_MARGIN * 2) as u32;
         let height = image_h + (SHADOW_MARGIN * 2) as u32;
         let x = image_x - SHADOW_MARGIN;
         let y = image_y - SHADOW_MARGIN;
-        // 优先单次 SetWindowPos 原子移动+改尺寸（不在中间留下「新位置旧尺寸」帧）；
-        // 没有平台宿主（测试/单机回退）才退回 winit 两步接口。
-        let applied = self
-            .host
-            .as_ref()
-            .is_some_and(|host| host.set_bounds(self.key, x, y, width, height));
-        if !applied {
-            self.window.set_outer_position(PhysicalPosition::new(x, y));
-            let _ = self
-                .window
-                .request_inner_size(PhysicalSize::new(width, height));
-        }
         self.rect = PhysicalRect::new(x, y, width, height);
     }
 
@@ -1089,13 +1098,11 @@ impl Pin {
 
     fn resize(&mut self, width: u32, height: u32) {
         if self.rect.width == width && self.rect.height == height {
-            // 自己用 `set_bounds` 改尺寸触发的 Resized 回声：矩形已经是最新，不重复重绘。
+            // 分层呈现自身更新尺寸触发的 Resized 回声：矩形已是最新，不重复重绘。
             return;
         }
         self.rect.width = width;
         self.rect.height = height;
-        // 不在这里 configure：统一放到 render_inner 里，保证 configure 与
-        // 下一次 present 在同一帧完成，中间不留下无有效画面的可见窗口。
         self.window.request_redraw();
     }
 
@@ -1133,16 +1140,104 @@ impl Pin {
         }
     }
 
-    /// 尺寸变化时只重建一次交换链；尺寸未变时完全跳过 configure。
-    fn ensure_surface_size(&mut self) {
+    /// 离屏目标纹理与读回缓冲只在像素尺寸变化（或上次读回异常被释放）时重建。
+    fn ensure_target_size(&mut self) {
         let width = self.rect.width.max(1);
         let height = self.rect.height.max(1);
-        if self.config.width == width && self.config.height == height {
+        let needed_stride = layered_bytes_per_row(width);
+        if self.target.is_some()
+            && self.readback.is_some()
+            && self.target_size == (width, height)
+            && u64::from(self.readback_stride) == needed_stride
+        {
             return;
         }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("jta-rust-pin-offscreen"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("jta-rust-pin-readback"),
+            size: needed_stride * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.target = Some(texture);
+        self.target_view = Some(view);
+        self.target_size = (width, height);
+        self.readback = Some(readback);
+        self.readback_stride = needed_stride as u32;
+    }
+
+    /// 等待并读取离屏 BGRA 像素到紧凑 Vec（去掉 256 字节行对齐填充）。
+    /// 失败/超时返回 false，由调用方释放旧 readback 缓冲，避免下次 map 触发已映射断言。
+    fn copy_readback_to_bgra(&mut self, width: u32, height: u32) -> bool {
+        let Some(buffer) = self.readback.as_ref() else {
+            return false;
+        };
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let outcome = loop {
+            let _ = self.device.poll(wgpu::Maintain::Poll);
+            if let Ok(result) = rx.try_recv() {
+                break Some(result);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        match outcome {
+            Some(Ok(())) => {
+                {
+                    let mapped = slice.get_mapped_range();
+                    let row_bytes = width as usize * 4;
+                    let stride = self.readback_stride as usize;
+                    self.layered_bgra.resize(row_bytes * height as usize, 0);
+                    for row in 0..height as usize {
+                        let src = row * stride;
+                        let dst = row * row_bytes;
+                        self.layered_bgra[dst..dst + row_bytes]
+                            .copy_from_slice(&mapped[src..src + row_bytes]);
+                    }
+                    drop(mapped);
+                }
+                buffer.unmap();
+                true
+            }
+            Some(Err(err)) => {
+                tracing::warn!(key = self.key, %err, "贴图离屏读回 map 失败");
+                false
+            }
+            None => {
+                tracing::warn!(key = self.key, "贴图离屏读回 map 超时");
+                false
+            }
+        }
+    }
+
+    fn note_gpu_failure(&mut self) {
+        self.gpu_errors = self.gpu_errors.saturating_add(1);
+        if self.gpu_errors >= 3 {
+            self.rebuild_pending = true;
+            self.gpu_errors = 0;
+        }
     }
 
     fn forward_to_egui(&mut self, event: &WindowEvent) -> bool {
@@ -1189,40 +1284,13 @@ impl Pin {
         let Some(gpu) = overlay::recreate_gpu() else {
             return;
         };
-        let surface = match gpu.instance.create_surface(self.window.clone()) {
-            Ok(surface) => surface,
-            Err(err) => {
-                tracing::error!(key = self.key, %err, "贴图重建 surface 失败");
-                return;
-            }
-        };
-        let caps = surface.get_capabilities(&gpu.adapter);
-        let Some(format) = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|format| format.is_srgb())
-            .or_else(|| caps.formats.first().copied())
-        else {
-            return;
-        };
-        let alpha_mode = caps
-            .alpha_modes
-            .iter()
-            .copied()
-            .find(|mode| *mode == wgpu::CompositeAlphaMode::PreMultiplied)
-            .unwrap_or(caps.alpha_modes[0]);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: self.rect.width,
-            height: self.rect.height,
-            present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 1,
-        };
-        surface.configure(&gpu.device, &config);
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        // 离屏目标与读回缓冲绑在旧 device 上，置空后由 ensure_target_size 在新 device 上重建。
+        self.target = None;
+        self.target_view = None;
+        self.target_size = (0, 0);
+        self.readback = None;
+        self.readback_stride = 0;
 
         self.egui = egui::Context::default();
         if let Some(font) = self.font {
@@ -1257,26 +1325,19 @@ impl Pin {
             "jta-rust-pin",
             pixels,
             TextureOptions {
-                magnification: if self.scale > 1.0 {
-                    egui::TextureFilter::Nearest
-                } else {
-                    egui::TextureFilter::Linear
-                },
+                magnification: egui::TextureFilter::Linear,
                 minification: egui::TextureFilter::Linear,
                 ..Default::default()
             },
         );
         self.renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
-        self.surface = surface;
-        self.config = config;
         self.device = gpu.device;
         self.queue = gpu.queue;
         self.egui_state = egui_state;
         self.texture = texture;
-        self.texture_nearest = self.scale > 1.0;
-        self.surface_lost = 0;
+        self.gpu_errors = 0;
         self.rebuild_pending = false;
-        tracing::warn!(key = self.key, "贴图 GPU 已重建");
+        tracing::warn!(key = self.key, "贴图 GPU 已重建（离屏渲染资源）");
         self.window.request_redraw();
     }
 
@@ -1284,10 +1345,29 @@ impl Pin {
         // §6.3：贴图渲染 panic 不能带走整个进程。
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_inner())).is_err() {
             tracing::error!(key = self.key, "贴图渲染发生 panic，已拦截");
+            // panic 可能发生在映射期间：丢弃旧读回缓冲，防止下次 map 命中“已映射”断言。
+            self.readback = None;
+            self.note_render_failure(false);
         }
     }
 
+    fn note_render_failure(&mut self, gpu_error: bool) {
+        if gpu_error {
+            self.note_gpu_failure();
+            self.readback = None;
+        }
+        self.present_failures = self.present_failures.saturating_add(1);
+        if self.pending_show && self.present_failures >= 4 {
+            tracing::error!(key = self.key, "贴图首帧多次呈现失败，关闭窗口并释放预算");
+            self.close_requested = true;
+        }
+        self.window.request_redraw();
+    }
+
     fn render_inner(&mut self) {
+        if self.close_requested {
+            return;
+        }
         if self.rebuild_pending {
             self.rebuild_gpu();
             return;
@@ -1297,20 +1377,19 @@ impl Pin {
         let output = ctx.run(raw_input, |ctx| self.paint(ctx));
         self.egui_state
             .handle_platform_output(self.window.as_ref(), output.platform_output);
-        // paint 里的旋转可能改变窗口尺寸；在取 surface 前统一对账一次，
-        // 保证一次尺寸变化只 configure 一次，且 configure 后立即渲染并 present。
-        self.ensure_surface_size();
+        // paint 里的旋转只改了 self.rect；在这里按最新尺寸对齐离屏目标，
+        // 随后用同一次 UpdateLayeredWindow 原子提交新位置、新尺寸与新像素。
+        self.ensure_target_size();
+        let width = self.target_size.0;
+        let height = self.target_size.1;
         let pixels_per_point = output.pixels_per_point;
         let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.rect.width, self.rect.height],
+            size_in_pixels: [width, height],
             pixels_per_point,
         };
         for (id, delta) in &output.textures_delta.set {
             self.renderer
                 .update_texture(&self.device, &self.queue, *id, delta);
-        }
-        for id in &output.textures_delta.free {
-            self.renderer.free_texture(id);
         }
         let jobs = ctx.tessellate(output.shapes, pixels_per_point);
         let mut encoder = self
@@ -1320,36 +1399,20 @@ impl Pin {
             });
         self.renderer
             .update_buffers(&self.device, &self.queue, &mut encoder, &jobs, &screen);
-        let frame = match self.surface.get_current_texture() {
-            Ok(frame) => {
-                self.surface_lost = 0;
-                frame
-            }
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface_lost = self.surface_lost.saturating_add(1);
-                if self.surface_lost >= 3 {
-                    self.rebuild_pending = true;
-                } else {
-                    self.surface.configure(&self.device, &self.config);
-                }
-                // configure 之后必须再出一帧，否则可见窗口会停在空白/旧帧。
-                self.window.request_redraw();
-                return;
-            }
-            Err(err) => {
-                tracing::debug!(key = self.key, %err, "贴图取 surface 失败");
-                return;
-            }
+        let (Some(view), Some(target), Some(readback)) = (
+            self.target_view.as_ref(),
+            self.target.as_ref(),
+            self.readback.as_ref(),
+        ) else {
+            self.note_render_failure(true);
+            return;
         };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
         {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("jta-rust-pin"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -1361,48 +1424,61 @@ impl Pin {
                 .forget_lifetime();
             self.renderer.render(&mut pass, &jobs, &screen);
         }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.readback_stride),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
         self.queue.submit(Some(encoder.finish()));
-        frame.present();
+        for id in &output.textures_delta.free {
+            self.renderer.free_texture(id);
+        }
+
+        if !self.copy_readback_to_bgra(width, height) {
+            self.note_render_failure(true);
+            return;
+        }
+        self.gpu_errors = 0;
+
+        let show = self.pending_show;
+        let rect = self.rect;
+        let presented = self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.present_layered(self.key, rect, &self.layered_bgra, show));
+        if !presented {
+            self.note_render_failure(false);
+            return;
+        }
+        self.present_failures = 0;
         self.presented_once = true;
-        // 首帧已经完整上屏，此时再映射窗口，DWM 不会合成到未初始化的 surface。
         if self.pending_show {
             self.pending_show = false;
-            self.window.set_visible(true);
             if let Some(host) = self.host.as_ref() {
                 host.after_show(self.key);
             }
-            self.window.request_redraw();
+            // 分层位图已写入并由平台层显示（且已 flush DWM）：不再调用 set_visible 或额外
+            // request_redraw，避免 winit 重写 GWL_EXSTYLE 和多刷一帧。
         }
-    }
-
-    /// 放大到 100% 以上用最近邻，缩小用线性；只在跨过阈值时重建纹理。
-    fn refresh_texture_filter(&mut self) {
-        let nearest = self.scale > 1.0;
-        if nearest == self.texture_nearest {
-            return;
-        }
-        let pixels = egui::ColorImage::from_rgba_unmultiplied(
-            [self.image.width as usize, self.image.height as usize],
-            &self.image.rgba,
-        );
-        self.texture = self.egui.load_texture(
-            "jta-rust-pin",
-            pixels,
-            TextureOptions {
-                magnification: if nearest {
-                    egui::TextureFilter::Nearest
-                } else {
-                    egui::TextureFilter::Linear
-                },
-                minification: egui::TextureFilter::Linear,
-                ..Default::default()
-            },
-        );
-        self.texture_nearest = nearest;
     }
 
     fn paint(&mut self, ctx: &egui::Context) {
-        self.refresh_texture_filter();
         let ppp = ctx.pixels_per_point();
         let width = self.rect.width as f32 / ppp;
         let height = self.rect.height as f32 / ppp;
@@ -1684,5 +1760,15 @@ mod tests {
         // 窗口尺寸 = 图片 + 两侧外边距；图片原点由外边距回推，不能把阴影算进图片。
         assert_eq!(w + (SHADOW_MARGIN * 2) as u32, 87);
         assert_eq!(placement.x - SHADOW_MARGIN, 4);
+    }
+
+    #[test]
+    fn layered_bytes_per_row_aligns_to_256_without_overflow() {
+        assert_eq!(layered_bytes_per_row(1), 256);
+        assert_eq!(layered_bytes_per_row(64), 256);
+        assert_eq!(layered_bytes_per_row(65), 512);
+        assert_eq!(layered_bytes_per_row(1920), 7680);
+        assert_eq!(layered_bytes_per_row(0), 256);
+        assert!(layered_bytes_per_row(65535) >= 65535 * 4);
     }
 }

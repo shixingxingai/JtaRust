@@ -278,8 +278,8 @@ pub trait ScreenCapture: Send + Sync {
 
     /// 长截图预研接口：按屏幕物理矩形抓取一帧（固定视口反复调用即可滚动采集）。
     ///
-    /// 默认未实现，非 Windows 平台可以后续补；Windows 后端先用虚拟桌面抓取后裁剪，
-    /// 将来换成 WGC 窗口/区域直采时，上层调用代码不需要改。
+    /// 默认未实现，非 Windows 平台可以后续补；Windows 后端直接对目标矩形做 GDI
+    /// 抓屏（不先抓全虚拟桌面再裁剪，也不走每帧 WGC 会话），避免全屏重读与采集边框闪烁。
     fn request_region(&self, region: PhysicalRect, tx: ImageSender) -> Result<()> {
         let _ = (region, tx);
         Err(PlatformError::NotImplemented("区域抓取"))

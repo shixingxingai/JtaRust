@@ -12,7 +12,7 @@
   要构建的目标，默认 x64 + arm64。
 #>
 param(
-    [string]$Version = "1.5.2",
+    [string]$Version = "1.5.3",
     [switch]$NoSign,
     [string[]]$Targets = @("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
 )
@@ -34,7 +34,17 @@ foreach ($target in $Targets) {
     if (-not (Test-Path $source)) { throw "找不到产物：$source" }
     $short = if ($target -like "aarch64*") { "arm64" } else { "x64" }
     $destination = Join-Path $dist "JtaRust-$short.exe"
+    # 先清掉同名旧产物与历史版本便携包：防止构建/拷贝失败后旧二进制被当成新包上传。
+    Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -Path $dist -Filter "JtaRust-*-portable-$short.zip" -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop }
     Copy-Item -Force $source $destination
+    if ($Version -match '^\d+\.\d+\.\d+$') {
+        $fileVersion = (Get-Item -LiteralPath $destination).VersionInfo.FileVersion
+        if ($fileVersion -notlike "$Version.*") {
+            throw "版本资源不匹配：期望 $Version，实际 $fileVersion（$destination）"
+        }
+    }
     $artifacts += $destination
 
     # 便携版 zip：exe + 许可/隐私文件，解压即用（§10.3）。
@@ -131,7 +141,9 @@ $lines = foreach ($file in $artifacts) {
         "$hash  $([System.IO.Path]::GetFileName($file))"
     }
 }
-Set-Content -Path $sums -Value $lines -Encoding utf8
+# 用 LF 写标准 sha256sum 清单：Windows CRLF 会让 GNU `sha256sum -c` 把 `\r` 当成文件名的一部分。
+$sumsText = ($lines -join "`n") + "`n"
+[System.IO.File]::WriteAllText($sums, $sumsText, [System.Text.UTF8Encoding]::new($false))
 Write-Host "完成：$dist"
 Get-Content $sums
 # 可选工具缺失（cyclonedx/about）不应让打包脚本以失败退出。

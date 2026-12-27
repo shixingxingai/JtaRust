@@ -48,6 +48,18 @@ fn main() {
         let build = patch.parse::<u16>().unwrap_or(0);
         let numeric = format!("{major}.{minor}.{patch}.0");
 
+        // winresource 0.1.34 在 `WindowsResource::new()` 内部就会调用 `get_sdk()` 跑
+        // `reg query` 查注册表（早于下面的 `set_toolkit_path`）。通过官方支持的
+        // `RC_PATH` 环境变量提前指明 `rc.exe`，让它完全跳过注册表查询，
+        // 避免受限环境/沙箱把 reg.exe 拦截导致构建任务报错。
+        if std::env::var_os("RC_PATH").is_none()
+            && let Some(toolkit) = find_toolkit()
+        {
+            unsafe {
+                std::env::set_var("RC_PATH", std::path::Path::new(&toolkit).join("rc.exe"));
+            }
+        }
+
         let mut resource = winresource::WindowsResource::new();
         // 优先用显式指定的 SDK bin 目录；否则扫描常见安装路径，避免 winresource
         // 默认走 reg.exe 查询注册表（受限环境里会被安全策略拦截）。

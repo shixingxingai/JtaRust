@@ -124,6 +124,13 @@ impl LongCaptureShared {
     pub fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
+
+    /// 用户点「贴图」：结束 busy 状态，但**绝不关闭预览窗**——预览窗由 Hub 在
+    /// 新贴图首帧写入并 DWM flush 后统一关闭；若贴图创建失败预览仍完整保留。
+    pub fn hold_for_pin_transition(&mut self) {
+        self.busy = false;
+        self.touch();
+    }
 }
 
 pub type SharedLongCapture = Arc<Mutex<LongCaptureShared>>;
@@ -270,6 +277,15 @@ impl LongCaptureApp {
     pub(crate) fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let kind = self.shared_kind();
         self.recreate(event_loop, kind)
+    }
+
+    /// 「预览 → 贴图」交接完成后由 Hub 调用：新贴图首帧已写入并 flush DWM，
+    /// 此时才关闭预览窗口，避免旧窗先隐、新窗后显之间的桌面空档闪屏。
+    pub(crate) fn dismiss_for_pin_handoff(&mut self) {
+        self.mark_closed();
+        if let Some(window) = self.window.as_ref() {
+            window.set_visible(false);
+        }
     }
 
     /// 采集/Failed/处理中需要 100 ms 级轮询；预览稳定后保持 Wait。
@@ -1084,5 +1100,20 @@ mod tests {
         let tall = PhysicalRect::new(100, 100, 1700, 900);
         let (x, _) = hud_position(tall, desktop, PhysicalSize::new(380, 168));
         assert!(x >= 0 && x + 380 <= 1920, "没有外部空间时也不能跑出桌面");
+    }
+
+    #[test]
+    fn pin_transition_keeps_preview_open_until_hub_confirms_pin_presented() {
+        let mut shared = LongCaptureShared::new();
+        shared.busy = true;
+        shared.closed = false;
+        let revision_before = shared.revision;
+        shared.hold_for_pin_transition();
+        assert!(
+            !shared.closed,
+            "预览转贴图不能先置 closed，否则旧窗先隐导致闪屏"
+        );
+        assert!(!shared.busy);
+        assert!(shared.revision > revision_before);
     }
 }

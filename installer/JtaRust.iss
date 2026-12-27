@@ -3,7 +3,7 @@
 
 #define AppName "JtaRust"
 #ifndef AppVersion
-  #define AppVersion "1.5.2"
+  #define AppVersion "1.5.3"
 #endif
 #define AppPublisher "JtaRust contributors"
 #define AppExeName "jta-rust.exe"

@@ -5,6 +5,21 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **发布包混入旧 1.5.1 二进制**：`dist/` 取消 git 跟踪并加入 `.gitignore`；`package.ps1` 打包前清理旧 exe 与历史便携 zip，强校验生成物版本资源，`SHA256SUMS.txt` 改用无 BOM + LF 标准格式（`sha256sum -c` 可直接校验）；`build.rs` 在 `winresource` 初始化前用 `RC_PATH` 指定 `rc.exe`，不再启动 `reg.exe` 查注册表；`release.yml` 改为按当前版本精确上传产物并真实校验 `SHA256SUMS`，不再用 `dist/*.zip` 通配符把旧压缩包带进 Release；
+- **Win10 2004 之前贴图抓屏出现黑框**：`WDA_EXCLUDEFROMCAPTURE` 在 build < 19041 上 API 返回成功但按 `WDA_MONITOR`（黑块）处理；改为用 `RtlGetVersion` 按系统构建号（≥ 19041）判定，旧系统直接走 `ShowWindow` 隐藏回退，并在抓屏前 `DwmFlush` 确保显隐/排除已生效；覆盖层首帧上屏并 flush DWM 后再在覆盖层下恢复贴图；
+- **贴图黑边/黑底与透明度发黑、交换链缩放闪烁**：Windows 下 wgpu 24 的 Vulkan/DX12 HWND 交换链通常只给 `Opaque` alpha（DX12 固定 `DXGI_ALPHA_MODE_IGNORE`），原透明交换链 `Clear(TRANSPARENT)` 实测渲染成纯黑边距；贴图改为离屏 `Bgra8Unorm` 预乘渲染 + 读回 BGRA，由平台层 `UpdateLayeredWindow` 做像素级分层合成（`present_layered` 原子提交位置、尺寸与像素），不再依赖交换链 alpha 或贴图 `ResizeBuffers`；首帧像素未上屏前绝不强行映射窗口，连续失败自动关窗释放预算；
+- **窗口样式与穿透切换闪窗**：`set_click_through` 带 `SWP_NOREDRAW | SWP_NOOWNERZORDER` 且样式未变时跳过调用；`set_always_on_top` 幂等跳过并带 `SWP_NOREDRAW`；贴图拖拽走单次 `set_bounds` 平移位图不重绘；穿透热区离开时补一次重绘清掉左上角提示；
+- **覆盖层复用反复重建交换链**：`deactivate` 不再把窗口缩到 1×1 或 `surface.configure(1×1)`，隐藏窗口保留交换链尺寸，复用时仅在分辨率变化时 configure；非活跃覆盖层忽略事件与 egui 重绘请求；普通运行去掉首帧上屏后的额外 `request_redraw`；
+- **F3 / 文件贴图首次或空闲后卡顿**：F3、文件贴图与贴图分发路径补齐后台 GPU 预热，并加单飞保护避免重复适配器枚举；贴图默认图像过滤固定为 Linear，不再在缩放跨过 100% 时重建并整图重传纹理；
+- **长截图采集闪烁与预览转贴图闪屏**：区域抓帧直接对目标矩形做 `BitBlt`（不再抓全虚拟桌面再裁剪，也不每帧新建区域线程/建 WGC 会话），`request_region_no_cursor` 在采集线程内同步完成；长截图预览点「贴图」不再先置 `closed`，由 Hub 等新贴图首帧写入分层窗口并 flush DWM（`PinPresented`）后再关闭预览窗，贴图创建失败/超时时保留预览窗不丢结果。
+
+### 变更
+
+- `dist/` 不再入库（历史提交中的旧 1.5.1 产物已从索引移除，磁盘上由打包脚本重新生成）；
+- 贴图放大默认过滤从「>100% 最近邻」统一为线性过滤，消除 100% 边界的锐度跳变与纹理重建卡顿。
+
 ## [1.5.2] - 2026-12-21
 
 ### 修复

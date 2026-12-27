@@ -354,24 +354,33 @@ static PINS_AWAITING_REVEAL: AtomicBool = AtomicBool::new(false);
 
 impl CaptureCloak {
     fn hide_pins() {
-        for entry in pin_windows()
+        let windows = pin_windows()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
-        {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if windows.is_empty() {
+            return;
+        }
+        for entry in windows.values() {
             entry.window.set_capture_hidden(true);
         }
+        // 等 DWM 合成一轮，确保 WDA 排除或 ShowWindow 隐藏已反映到屏幕 DC 再抓屏。
+        drop(windows);
+        jta_rust_win::flush_dwm_composition();
     }
 
     fn reveal_pins() {
         // 只撤掉「抓屏排除」，用户自己隐藏的贴图仍保持隐藏。
-        for entry in pin_windows()
+        let windows = pin_windows()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
-        {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if windows.is_empty() {
+            return;
+        }
+        for entry in windows.values() {
             entry.window.set_capture_hidden(false);
         }
+        drop(windows);
+        jta_rust_win::flush_dwm_composition();
     }
 
     /// 一次性抓取（全屏复制）：抓完立刻恢复。
@@ -451,10 +460,12 @@ impl OverlayWindowHost for AppOverlayHost {
             && let Some(window) = guard.as_ref()
         {
             window.reapply_after_show(false);
-            // 旧 Win10 抓屏前被 ShowWindow 隐藏的贴图：此刻在覆盖层下面恢复
-            // （用户看不到弹出），再把覆盖层提到置顶层最上面，保证贴图不盖画面。
+            // 先确保覆盖层冻结帧本身已被 DWM 合成上屏，再在覆盖层下面恢复被隐藏的贴图，
+            // 避免恢复瞬间用户看到实时桌面上的贴图跳变（旧 Win10 ShowWindow 回退路径）。
+            jta_rust_win::flush_dwm_composition();
             if reveal_capture_hidden_pins() {
                 window.raise();
+                jta_rust_win::flush_dwm_composition();
             }
         }
     }
@@ -586,6 +597,22 @@ impl PinWindowHost for AppPinHost {
         {
             entry.window.reapply_after_show(true);
         }
+    }
+
+    fn present_layered(&self, key: u64, rect: PhysicalRect, bgra: &[u8], show: bool) -> bool {
+        if let Ok(guard) = pin_windows().lock()
+            && let Some(entry) = guard.get(&key)
+        {
+            return entry.window.present_layered(
+                rect.x,
+                rect.y,
+                rect.width.max(1),
+                rect.height.max(1),
+                bgra,
+                show,
+            );
+        }
+        false
     }
 
     fn set_bounds(&self, key: u64, x: i32, y: i32, width: u32, height: u32) -> bool {
@@ -791,6 +818,8 @@ fn request_capture(repeat: bool) {
 }
 
 fn request_pin_from_clipboard() {
+    // 尽早后台预热 GPU（60 秒空闲回收后首次 F3 尤其需要），与读剪贴板并行。
+    jta_rust_ui::overlay::prewarm_gpu();
     let (state, commands) = transition(AppEvent::Hotkey(HotkeyKind::Pin));
     if state != AppState::Pinning || !commands.contains(&Command::CreatePin) {
         notify(tr(Key::NotifyPinFailedTitle), tr(Key::NotifyCaptureBusy));
@@ -953,7 +982,7 @@ fn capture_flow(repeat: bool) -> Result<()> {
             let pinned = run_long_capture(&result, &config, &backend, font);
             transition(AppEvent::LongCaptureDone);
             match pinned {
-                Ok(Some((image, origin))) => create_pin(image, Some(origin)),
+                Ok(Some((image, origin))) => create_pin(image, Some(origin), true),
                 Ok(None) => {}
                 Err(err) => {
                     warn!(%err, "长截图失败");
@@ -1003,7 +1032,7 @@ fn capture_flow(repeat: bool) -> Result<()> {
             }
             info!(path = %path.display(), "已保存截图");
         }
-        CommitTarget::Pin => create_pin(image, Some(pin_origin)),
+        CommitTarget::Pin => create_pin(image, Some(pin_origin), false),
     }
     transition(AppEvent::CommitDone);
     jta_rust_win::trim_working_set();
@@ -1347,10 +1376,11 @@ fn capture_scroll_and_preview(
                     Err(err) => user_message(&anyhow::Error::from(err)),
                 },
                 LongCaptureAction::Pin => {
+                    // 不在这里先把预览窗关掉：让预览保持可见，由 Hub 等新贴图首帧
+                    // 写入分层窗口并 flush DWM 后再发 PinPresented 关闭预览。
+                    // 若预算拒绝/建窗失败，预览窗继续保留，长图结果不会丢失。
                     if let Ok(mut shared) = shared.lock() {
-                        shared.closed = true;
-                        shared.busy = false;
-                        shared.touch();
+                        shared.hold_for_pin_transition();
                     }
                     return Ok(Some((image.clone(), origin)));
                 }
@@ -1518,7 +1548,7 @@ fn spawn_pin_from_clipboard() {
         .spawn(move || {
             let backend = backend();
             match backend.read_image() {
-                Ok(Some(image)) => create_pin(image, None),
+                Ok(Some(image)) => create_pin(image, None, false),
                 Ok(None) => {
                     warn!("剪贴板里没有图片，无法贴图");
                     notify(
@@ -1540,6 +1570,7 @@ fn spawn_pin_from_clipboard() {
 }
 
 fn spawn_pin_file(path: &str) {
+    jta_rust_ui::overlay::prewarm_gpu();
     let path = path.to_owned();
     let _ = std::thread::Builder::new()
         .name("jta-rust-pin-file".into())
@@ -1551,7 +1582,7 @@ fn spawn_pin_file(path: &str) {
                     rgba.height(),
                     rgba.into_raw(),
                 ) {
-                    Some(image) => create_pin(image, None),
+                    Some(image) => create_pin(image, None, false),
                     None => {
                         notify(
                             tr(Key::NotifyPinFailedTitle),
@@ -1577,13 +1608,22 @@ fn spawn_pin_file(path: &str) {
 /// `anchor` 是**图片内容**左上角的屏幕物理坐标：
 /// - 覆盖层点「贴图」时传选区原点，保证成品与预览像素级对齐（不受光标位置影响）；
 /// - 剪贴板 / 文件贴图传 `None`，沿用「出现在光标处 + 恢复上次位置」的行为。
-fn create_pin(image: jta_rust_platform::RawImage, anchor: Option<PhysicalPoint>) {
-    let ok = dispatch_pin(image, anchor);
+fn create_pin(
+    image: jta_rust_platform::RawImage,
+    anchor: Option<PhysicalPoint>,
+    close_long_capture_on_pin: bool,
+) {
+    let ok = dispatch_pin(image, anchor, close_long_capture_on_pin);
     transition(AppEvent::PinCreated(ok));
 }
 
 /// 只负责预算检查与投递，不碰应用状态；长截图预览里点「贴图」时复用它。
-fn dispatch_pin(image: RawImage, anchor: Option<PhysicalPoint>) -> bool {
+fn dispatch_pin(
+    image: RawImage,
+    anchor: Option<PhysicalPoint>,
+    close_long_capture_on_pin: bool,
+) -> bool {
+    jta_rust_ui::overlay::prewarm_gpu();
     let config = config();
     let windows = pin_windows()
         .lock()
@@ -1643,6 +1683,7 @@ fn dispatch_pin(image: RawImage, anchor: Option<PhysicalPoint>) -> bool {
     let dispatched = hub::dispatch(UiCommand::Pins(PinJob {
         images: vec![item],
         options,
+        close_long_capture_on_pin,
     }));
     if let Err(err) = dispatched {
         warn!(%err, "投递贴图任务失败");

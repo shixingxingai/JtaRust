@@ -1,4 +1,6 @@
 /target
+# 发布产物由 package.ps1 / CI 现编生成，不入库，避免旧版本 exe/zip 被误发或误运行
+/dist/
 **/*.rs.bk
 *.pdb
 *.log

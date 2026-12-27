@@ -9,7 +9,14 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use jta_rust_core::geom::PhysicalRect;
 use jta_rust_platform::{PlatformError, Result, WindowExt};
 use raw_window_handle::RawWindowHandle;
-use windows_sys::Win32::Foundation::{GetLastError, HWND, POINT, RECT, TRUE};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, POINT, RECT, SIZE, TRUE};
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+use windows_sys::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
+    HDC, HGDIOBJ, ReleaseDC, SelectObject,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmSetCandidateWindow,
     ImmSetCompositionWindow,
@@ -18,15 +25,144 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
     IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 const CFS_FORCE_POSITION: u32 = 0x20;
 
-/// `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 能力缓存。
-/// 0 = 未探测，1 = 可用（Win10 2004+ / Win11），2 = 不可用（旧 Win10 走回退隐藏）。
+/// `WDA_EXCLUDEFROMCAPTURE` 从 Windows 10 2004（build 19041）起才真正“从捕获中排除”。
+/// 在更早的 Win10（1809/1903/1909，build < 19041）上，`SetWindowDisplayAffinity` 会返回成功，
+/// 但系统按 `WDA_MONITOR` 处理（截图中出现纯黑块）——所以必须按 OS 构建号判断，不能看返回值。
+const WDA_EXCLUDE_MIN_BUILD: u32 = 19041;
+
+/// `SetWindowDisplayAffinity` 运行时调用失败缓存（仅在 build >= 19041 后启用 API 路径）：
+/// 0 = 未探测，1 = 可用，2 = API 调用失败（回退 ShowWindow 隐藏）。
 static WDA_EXCLUDE_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct RtlOsVersionInfoW {
+    dwOSVersionInfoSize: u32,
+    dwMajorVersion: u32,
+    dwMinorVersion: u32,
+    dwBuildNumber: u32,
+    dwPlatformId: u32,
+    szCSDVersion: [u16; 128],
+}
+
+/// 用 `ntdll!RtlGetVersion` 读取真实构建号（不受 manifest 兼容声明影响，失败返回 0 走安全回退）。
+fn current_windows_build() -> u32 {
+    static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| unsafe {
+        let mut name: Vec<u16> = "ntdll.dll".encode_utf16().collect();
+        name.push(0);
+        let module = GetModuleHandleW(name.as_ptr());
+        if module == 0 {
+            return 0;
+        }
+        let Some(proc) = GetProcAddress(module, c"RtlGetVersion".as_ptr() as _) else {
+            return 0;
+        };
+        let func: unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32 =
+            std::mem::transmute(proc);
+        let mut info = RtlOsVersionInfoW {
+            dwOSVersionInfoSize: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+            dwMajorVersion: 0,
+            dwMinorVersion: 0,
+            dwBuildNumber: 0,
+            dwPlatformId: 0,
+            szCSDVersion: [0; 128],
+        };
+        if func(&mut info) >= 0 {
+            info.dwBuildNumber
+        } else {
+            0
+        }
+    })
+}
+
+fn supports_wda_exclude(build: u32) -> bool {
+    build >= WDA_EXCLUDE_MIN_BUILD
+}
+
+/// 强制等待一次 DWM 桌面合成完成。用于抓屏前让贴图隐藏/显示排除生效，
+/// 以及分层贴图上屏后确保合成器已拿到像素再关闭覆盖层。
+pub fn flush_dwm_composition() {
+    unsafe {
+        let _ = DwmFlush();
+    }
+}
+
+/// `present_layered` 用的 GDI 资源 RAII：先还原旧位图再删位图/DC，避免句柄泄漏。
+struct LayeredResources {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+}
+
+impl LayeredResources {
+    fn create(width: u32, height: u32) -> Option<(Self, *mut u8)> {
+        unsafe {
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc == 0 {
+                ReleaseDC(0, screen_dc);
+                return None;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    // 负高度 = top-down DIB，与逐行 BGRA 顺序一致，无需翻转。
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed()],
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(screen_dc, &info, DIB_RGB_COLORS, &mut bits, 0, 0);
+            if bitmap == 0 || bits.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(0, screen_dc);
+                return None;
+            }
+            let previous = SelectObject(mem_dc, bitmap as HGDIOBJ);
+            Some((
+                Self {
+                    screen_dc,
+                    mem_dc,
+                    bitmap,
+                    previous,
+                },
+                bits as *mut u8,
+            ))
+        }
+    }
+}
+
+impl Drop for LayeredResources {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.previous);
+            DeleteObject(self.bitmap as HGDIOBJ);
+            DeleteDC(self.mem_dc);
+            ReleaseDC(0, self.screen_dc);
+        }
+    }
+}
 
 impl WinWindow {
     /// 显示后把被 winit `set_visible(true)` 重写掉的扩展样式位补回来。
@@ -91,15 +227,20 @@ impl WindowExt for WinWindow {
     }
 
     fn set_click_through(&self, on: bool) {
-        // 透明分层 + 穿透后必须 SWP_FRAMECHANGED，否则要等下一次样式变更才生效（§5.4）。
-        let mut style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) } as u32;
+        // WS_EX_TRANSPARENT 改变命中测试必须带 SWP_FRAMECHANGED 才立即生效（§5.4），
+        // 但叠加 SWP_NOREDRAW 避免触发 WM_PAINT 导致分层位图闪帧；样式未变时零调用。
+        let old_style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) } as u32;
+        let mut new_style = old_style;
         if on {
-            style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            new_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
         } else {
-            style &= !WS_EX_TRANSPARENT;
+            new_style &= !WS_EX_TRANSPARENT;
+        }
+        if old_style == new_style {
+            return;
         }
         unsafe {
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style as isize);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_style as isize);
             SetWindowPos(
                 self.hwnd,
                 0,
@@ -107,12 +248,22 @@ impl WindowExt for WinWindow {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_NOOWNERZORDER
+                    | SWP_NOREDRAW
+                    | SWP_FRAMECHANGED,
             );
         }
     }
 
     fn set_always_on_top(&self, on: bool) {
+        let style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) } as u32;
+        if (style & WS_EX_TOPMOST != 0) == on {
+            return;
+        }
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -121,7 +272,7 @@ impl WindowExt for WinWindow {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW,
             );
         }
     }
@@ -181,11 +332,28 @@ impl WindowExt for WinWindow {
     }
 
     fn set_capture_hidden(&self, on: bool) {
-        // `DWMWA_CLOAKED` 是**只读**属性：`DwmSetWindowAttribute(DWMWA_CLOAKED)`
-        // 返回 E_INVALIDARG（实测 0x80070057），所以不能用它来 cloak。
-        // 改用 `WDA_EXCLUDEFROMCAPTURE`：窗口照常显示，但不进 WGC/GDI 捕获
-        // （Windows 10 2004+）。更老的系统退回 ShowWindow 隐藏（恢复时机由
-        // 上层挪到覆盖层首帧上屏后，避免贴图在用户眼前消失再弹出）。
+        // `DWMWA_CLOAKED` 是只读属性；WDA_EXCLUDEFROMCAPTURE 只在 Win10 2004+（19041+）
+        // 才真正把窗口从捕获中排除。更早的 Win10 上该 API 返回 TRUE 却按 WDA_MONITOR
+        // 画黑块，所以旧系统直接走 ShowWindow 隐藏/恢复，恢复时机由上层控制。
+        let build = current_windows_build();
+        if !supports_wda_exclude(build) {
+            if on {
+                unsafe {
+                    SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
+                    if IsWindowVisible(self.hwnd) != 0 {
+                        ShowWindow(self.hwnd, SW_HIDE);
+                        self.hidden_for_capture.store(true, Ordering::Release);
+                    }
+                }
+            } else {
+                unsafe { SetWindowDisplayAffinity(self.hwnd, WDA_NONE) };
+                if self.hidden_for_capture.swap(false, Ordering::AcqRel) {
+                    unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                }
+            }
+            return;
+        }
+
         if on {
             if WDA_EXCLUDE_STATE.load(Ordering::Acquire) != 2 {
                 let ok =
@@ -200,17 +368,17 @@ impl WindowExt for WinWindow {
                 }
                 WDA_EXCLUDE_STATE.store(2, Ordering::Release);
                 tracing::debug!(
-                    "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 不可用，回退为隐藏贴图"
+                    build,
+                    "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 调用失败，回退为隐藏贴图"
                 );
             }
+            unsafe { SetWindowDisplayAffinity(self.hwnd, WDA_NONE) };
             if unsafe { IsWindowVisible(self.hwnd) } != 0 {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.hidden_for_capture.store(true, Ordering::Release);
             }
         } else {
-            if WDA_EXCLUDE_STATE.load(Ordering::Acquire) != 2 {
-                unsafe { SetWindowDisplayAffinity(self.hwnd, WDA_NONE) };
-            }
+            unsafe { SetWindowDisplayAffinity(self.hwnd, WDA_NONE) };
             if self.hidden_for_capture.swap(false, Ordering::AcqRel) {
                 unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
             }
@@ -264,5 +432,128 @@ impl WindowExt for WinWindow {
             (rect.right - rect.left).max(0) as u32,
             (rect.bottom - rect.top).max(0) as u32,
         ))
+    }
+}
+
+impl WinWindow {
+    /// 用分层窗口逐像素合成呈现预乘 BGRA 帧，并原子更新位置与尺寸。
+    ///
+    /// 背景：wgpu 24 的 DX12 HWND 交换链固定 `DXGI_ALPHA_MODE_IGNORE` 且只上报 `Opaque`，
+    /// 实测 Windows 的 Vulkan WSI 也常只给 `Opaque`；用透明交换链时 `Clear(TRANSPARENT)`
+    /// 的边距会变成纯黑矩形。改为离屏渲染后经 `UpdateLayeredWindow` 交给 DWM 做逐像素合成，
+    /// 在所有 Windows 10 显卡/驱动上都得到真正的像素级透明与平滑透明度调节，且不再触发
+    /// 交换链 ResizeBuffers / Outdated 闪烁。`show` 为 true 时在像素写入后显示并 flush DWM。
+    pub fn present_layered(
+        &self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        show: bool,
+    ) -> bool {
+        if !layered_bgra_len_matches(width, height, bgra.len()) {
+            tracing::warn!(
+                width,
+                height,
+                len = bgra.len(),
+                "分层贴图像素长度不一致，拒绝呈现"
+            );
+            return false;
+        }
+        unsafe {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+            if style & WS_EX_LAYERED == 0 {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (style | WS_EX_LAYERED) as isize);
+            }
+        }
+        let Some((res, bits)) = LayeredResources::create(width, height) else {
+            tracing::warn!("创建分层贴图 DIB 资源失败");
+            return false;
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits, bgra.len());
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let dst = POINT { x, y };
+            let size = SIZE {
+                cx: width as i32,
+                cy: height as i32,
+            };
+            let src = POINT { x: 0, y: 0 };
+            let ok = UpdateLayeredWindow(
+                self.hwnd,
+                res.screen_dc,
+                &dst,
+                &size,
+                res.mem_dc,
+                &src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+            drop(res);
+            if ok == 0 {
+                tracing::warn!(err = GetLastError(), "UpdateLayeredWindow 呈现失败");
+                return false;
+            }
+            if show {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.reapply_after_show(true);
+                flush_dwm_composition();
+            }
+        }
+        true
+    }
+}
+
+fn layered_bgra_len_matches(width: u32, height: u32, len: usize) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    u64::try_from(len).ok().is_some_and(|n| {
+        u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            == Some(n)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wda_exclude_requires_build_19041_and_never_relies_on_api_return_alone() {
+        assert!(supports_wda_exclude(19041));
+        assert!(supports_wda_exclude(19045), "Win10 22H2 支持真正排除");
+        assert!(supports_wda_exclude(22631), "Windows 11 支持真正排除");
+        assert!(!supports_wda_exclude(19040), "19041 前一位构建号不支持");
+        assert!(
+            !supports_wda_exclude(18363),
+            "Win10 1909 会把 WDA 当 WDA_MONITOR"
+        );
+        assert!(!supports_wda_exclude(18362), "Win10 1903 不支持真正排除");
+        assert!(!supports_wda_exclude(17763), "Win10 1809 不支持真正排除");
+        assert!(
+            !supports_wda_exclude(0),
+            "读取系统版本失败时必须走安全隐藏回退"
+        );
+    }
+
+    #[test]
+    fn layered_bgra_validation_rejects_zero_dims_and_wrong_length() {
+        assert!(layered_bgra_len_matches(2, 3, 24));
+        assert!(layered_bgra_len_matches(1920, 1080, 1920 * 1080 * 4));
+        assert!(!layered_bgra_len_matches(0, 3, 0));
+        assert!(!layered_bgra_len_matches(3, 0, 0));
+        assert!(!layered_bgra_len_matches(2, 3, 23));
+        assert!(!layered_bgra_len_matches(2, 3, 25));
+        assert!(!layered_bgra_len_matches(u32::MAX, u32::MAX, usize::MAX));
+        assert!(!layered_bgra_len_matches(u32::MAX, 0, 0));
     }
 }

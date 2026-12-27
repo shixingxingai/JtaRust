@@ -53,6 +53,7 @@ jobs:
       # 首个公开版本只发 x64（本机与 CI 已验证）；arm64 target 已配置，
       # 等真机/CI 验证后再把 -Targets 改回默认的 x64 + arm64。
       - name: Package (x64, signed when secrets are present)
+        id: package
         shell: pwsh
         env:
           SIGNTOOL: C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\signtool.exe
@@ -66,17 +67,30 @@ jobs:
             $env:JTARUST_PFX = "$env:RUNNER_TEMP\jta-rust.pfx"
           }
           ./tools/package.ps1 -Version $version -Targets x86_64-pc-windows-msvc
+          "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Verify checksums
         shell: pwsh
-        run: Get-Content dist/SHA256SUMS.txt
+        run: |
+          $version = "${{ steps.package.outputs.version }}"
+          $expectedZip = "dist/JtaRust-$version-portable-x64.zip"
+          if (-not (Test-Path $expectedZip)) { throw "缺少当前版本便携包：$expectedZip" }
+          foreach ($line in Get-Content dist/SHA256SUMS.txt) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line -split '\s+', 2
+            $file = Join-Path 'dist' $parts[1].Trim().TrimStart('*')
+            if (-not (Test-Path $file)) { throw "校验和引用的文件不存在：$file" }
+            $actual = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
+            if ($actual -ne $parts[0].ToLowerInvariant()) { throw "校验和不匹配：$file" }
+          }
 
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/*.exe
-            dist/*.zip
+            dist/JtaRust-x64.exe
+            dist/JtaRust-${{ steps.package.outputs.version }}-portable-x64.zip
+            dist/JtaRust-setup-${{ steps.package.outputs.version }}.exe
             dist/THIRD-PARTY-LICENSES.txt
             dist/SHA256SUMS.txt
             dist/bom.xml
