@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-27
+
 ### 修复
 
 - **发布包混入旧 1.5.1 二进制**：`dist/` 取消 git 跟踪并加入 `.gitignore`；`package.ps1` 打包前清理旧 exe 与历史便携 zip，强校验生成物版本资源，`SHA256SUMS.txt` 改用无 BOM + LF 标准格式（`sha256sum -c` 可直接校验）；`build.rs` 在 `winresource` 初始化前用 `RC_PATH` 指定 `rc.exe`，不再启动 `reg.exe` 查注册表；`release.yml` 改为按当前版本精确上传产物并真实校验 `SHA256SUMS`，不再用 `dist/*.zip` 通配符把旧压缩包带进 Release；
@@ -225,7 +227,8 @@
 - 系统集成：托盘、6 个全局热键、单实例、开机自启、设置窗口、命令行；
 - 工程保障：CI 门禁、架构边界检查、隐私检查、release 打包脚本。
 
-[Unreleased]: ../../compare/v1.5.2...HEAD
+[Unreleased]: ../../compare/v1.5.3...HEAD
+[1.5.3]: ../../releases/tag/v1.5.3
 [1.5.2]: ../../releases/tag/v1.5.2
 [1.5.1]: ../../releases/tag/v1.5.1
 [1.5.0]: ../../releases/tag/v1.5.0
