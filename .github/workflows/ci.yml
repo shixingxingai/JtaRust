@@ -23,7 +23,7 @@ jobs:
     name: fmt / clippy / test / arch / privacy
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 工具链由 rust-toolchain.toml 固定（channel + rustfmt/clippy/llvm-tools + 两个 target）。
       # 本机若 `rustup override` 到 GNU，override 优先；CI 永远走 MSVC。
@@ -65,7 +65,7 @@ jobs:
     name: coverage gate (core + platform >= 70%)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show
