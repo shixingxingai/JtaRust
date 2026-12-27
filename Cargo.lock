@@ -939,7 +939,7 @@ dependencies = [
  "raw-window-handle",
  "tracing",
  "windows 0.61.3",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
